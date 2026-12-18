@@ -10,7 +10,7 @@ use crate::aead::{self, NONCE_LEN};
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::bulletin::Bulletin;
-use crate::crypto::SignatureScheme;
+use crate::crypto::{ctx, SignatureScheme};
 use crate::identity::{InceptionRecord, NodeId};
 use crate::kem::KemScheme;
 use crate::keylog::{validate_chain, Identity, KeyEvent, VerifyError};
@@ -91,10 +91,13 @@ pub struct Bundle {
 }
 
 impl Bundle {
-    /// The bytes the BIB covers: the source identifier, the claimed name, and
-    /// a digest of the payload as it appears on the wire.
-    pub fn protected_bytes(&self) -> Vec<u8> {
+    /// The bytes the BIB covers: the algorithm suite, the source identifier,
+    /// the claimed name, and a digest of the payload as it appears on the
+    /// wire. The suite is bound so a bundle made under one suite never
+    /// verifies under another.
+    pub fn protected_bytes(&self, suite: u64) -> Vec<u8> {
         let mut buf = Vec::new();
+        buf.extend_from_slice(&suite.to_be_bytes());
         buf.extend_from_slice(&self.source_id);
         match &self.name {
             SourceName::SelfCertifying => buf.push(0),
@@ -146,7 +149,8 @@ pub fn verify_binding<S: SignatureScheme>(bundle: &Bundle) -> Result<NodeId, Ver
     }
     if !S::verify(
         &current_pk,
-        &bundle.protected_bytes(),
+        ctx::BIB,
+        &bundle.protected_bytes(S::SUITE),
         &bundle.bib.signature,
     ) {
         return Err(VerifyError::BibSignature);
@@ -197,7 +201,7 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
                 signature: Vec::new(),
             },
         };
-        let protected = bundle.protected_bytes();
+        let protected = bundle.protected_bytes(S::SUITE);
         bundle.bib.signature = self.id.sign_protected(&protected);
         bundle
     }

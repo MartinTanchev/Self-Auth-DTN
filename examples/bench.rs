@@ -4,7 +4,7 @@
 
 #[cfg(feature = "pq")]
 fn main() {
-    use self_auth_dtn::crypto::{MlDsa65, SignatureScheme};
+    use self_auth_dtn::crypto::{ctx, MlDsa65, SignatureScheme};
     use self_auth_dtn::kem::{KemScheme, MlKem1024};
     use std::time::Instant;
 
@@ -24,16 +24,16 @@ fn main() {
     let (pk, sk) = kp;
 
     let t = Instant::now();
-    let mut sig = MlDsa65::sign(&sk, message);
+    let mut sig = MlDsa65::sign(&sk, ctx::BIB, message);
     for _ in 1..iters {
-        sig = MlDsa65::sign(&sk, message);
+        sig = MlDsa65::sign(&sk, ctx::BIB, message);
     }
     let sign = t.elapsed() / iters;
 
     let t = Instant::now();
     let mut ok = true;
     for _ in 0..iters {
-        ok &= MlDsa65::verify(&pk, message, &sig);
+        ok &= MlDsa65::verify(&pk, ctx::BIB, message, &sig);
     }
     let verify = t.elapsed() / iters;
 

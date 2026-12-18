@@ -15,6 +15,7 @@
 mod common;
 use common::*;
 
+use self_auth_dtn::crypto::ctx;
 use self_auth_dtn::prelude::*;
 use self_auth_dtn::sha256::sha256;
 
@@ -40,7 +41,7 @@ fn bundle_with_log(
             signature: Vec::new(),
         },
     };
-    b.bib.signature = Sig::sign(signer, &b.protected_bytes());
+    b.bib.signature = Sig::sign(signer, ctx::BIB, &b.protected_bytes(SUITE_MOCK));
     b
 }
 
@@ -61,7 +62,7 @@ fn event(
         operational_public_key: operational.to_vec(),
         next_commitment,
         prior_event_hash: prior,
-        signature: Sig::sign(key, &body),
+        signature: Sig::sign(key, ctx::EVENT, &body),
     }
 }
 

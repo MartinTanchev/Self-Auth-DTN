@@ -1,11 +1,35 @@
 //! `SignatureScheme` trait and backends: `MockSig` (insecure, test-only,
-//! default) and `MlDsa65` (FIPS-204, behind `pq`). Swapping in another
+//! behind `mock`) and `MlDsa65` (FIPS-204, behind `pq`). Swapping in another
 //! backend replaces one impl block.
+//!
+//! Every signature is domain-separated by a context label ([`ctx`]), so a
+//! signature made for one purpose never verifies for another.
 
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 #[cfg(feature = "mock")]
 use crate::sha256::sha256;
+
+/// Context labels, one per kind of signed object. ML-DSA takes them as its
+/// context string; the mock prefixes them to the message.
+pub mod ctx {
+    /// The inception record, signed by the inception key.
+    pub const INCEPTION: &[u8] = b"self-auth-dtn/v3/inception";
+    /// A rotation event, signed by the establishment key it reveals.
+    pub const EVENT: &[u8] = b"self-auth-dtn/v3/event";
+    /// A bundle's BIB, signed by the current operational key.
+    pub const BIB: &[u8] = b"self-auth-dtn/v3/bib";
+    /// A bulletin, signed by a collective's root key.
+    pub const BULLETIN: &[u8] = b"self-auth-dtn/v3/bulletin";
+}
+
+/// Algorithm suite identifiers, carried on the wire and bound into every BIB.
+pub mod suite {
+    /// Insecure mock backends (tests only).
+    pub const MOCK: u64 = 0;
+    /// ML-DSA-65, SHA-256, ML-KEM-1024.
+    pub const ML_DSA_65_SHA256: u64 = 1;
+}
 
 /// A post-quantum-ready signature scheme.
 pub trait SignatureScheme {
@@ -15,16 +39,19 @@ pub trait SignatureScheme {
     /// True for insecure mock backends. Deployment code can assert
     /// `!S::IS_MOCK` at startup so a test backend cannot ship by accident.
     const IS_MOCK: bool = false;
+    /// The suite identifier (see [`suite`]). Bound into every BIB, so a
+    /// receiver running a different suite refuses the bundle.
+    const SUITE: u64;
 
     /// Derive a keypair deterministically from `seed`. Seeds must be unique and
     /// high-entropy; a live node should draw the seed from the OS RNG once.
     fn keygen(seed: &[u8; 32]) -> (Vec<u8>, Self::SecretKey);
 
-    /// Sign `message`, returning the signature bytes.
-    fn sign(secret: &Self::SecretKey, message: &[u8]) -> Vec<u8>;
+    /// Sign `message` under context label `ctx`.
+    fn sign(secret: &Self::SecretKey, ctx: &[u8], message: &[u8]) -> Vec<u8>;
 
-    /// Verify `signature` over `message` under `public_key`.
-    fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool;
+    /// Verify `signature` over `message` under `ctx` and `public_key`.
+    fn verify(public_key: &[u8], ctx: &[u8], message: &[u8], signature: &[u8]) -> bool;
 
     /// Best-effort secret destruction. Backends whose key types already wipe on
     /// drop can leave the default no-op.
@@ -53,9 +80,21 @@ pub mod sizes {
     pub const X25519_CT: usize = 32;
 }
 
+/// Frame `ctx` and `message` for schemes without a native context string:
+/// `u8(len(ctx)) || ctx || message`. Unambiguous because labels are < 256 B.
+#[cfg(feature = "mock")]
+fn framed(ctx: &[u8], message: &[u8]) -> Vec<u8> {
+    debug_assert!(ctx.len() < 256);
+    let mut m = Vec::with_capacity(1 + ctx.len() + message.len());
+    m.push(ctx.len() as u8);
+    m.extend_from_slice(ctx);
+    m.extend_from_slice(message);
+    m
+}
+
 /// INSECURE mock backend. For control-flow and tests only. The "public key"
 /// equals the secret seed, and a signature is `SHA-256(public_key ||
-/// message)`.
+/// framed(ctx, message))`.
 #[cfg(feature = "mock")]
 pub struct MockSig;
 
@@ -64,23 +103,22 @@ impl SignatureScheme for MockSig {
     type SecretKey = [u8; 32];
 
     const IS_MOCK: bool = true;
+    const SUITE: u64 = suite::MOCK;
 
     fn keygen(seed: &[u8; 32]) -> (Vec<u8>, Self::SecretKey) {
         // INSECURE by construction: public == secret.
         (seed.to_vec(), *seed)
     }
 
-    fn sign(secret: &Self::SecretKey, message: &[u8]) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(secret.len() + message.len());
-        buf.extend_from_slice(secret);
-        buf.extend_from_slice(message);
+    fn sign(secret: &Self::SecretKey, ctx: &[u8], message: &[u8]) -> Vec<u8> {
+        let mut buf = secret.to_vec();
+        buf.extend_from_slice(&framed(ctx, message));
         sha256(&buf).to_vec()
     }
 
-    fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        let mut buf = Vec::with_capacity(public_key.len() + message.len());
-        buf.extend_from_slice(public_key);
-        buf.extend_from_slice(message);
+    fn verify(public_key: &[u8], ctx: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        let mut buf = public_key.to_vec();
+        buf.extend_from_slice(&framed(ctx, message));
         sha256(&buf).as_slice() == signature
     }
 
@@ -103,6 +141,7 @@ pub struct MlDsa65;
 #[cfg(feature = "pq")]
 impl SignatureScheme for MlDsa65 {
     type SecretKey = fips204::ml_dsa_65::PrivateKey;
+    const SUITE: u64 = suite::ML_DSA_65_SHA256;
 
     fn keygen(seed: &[u8; 32]) -> (Vec<u8>, Self::SecretKey) {
         use fips204::traits::SerDes;
@@ -115,22 +154,21 @@ impl SignatureScheme for MlDsa65 {
         (pk.into_bytes().to_vec(), sk)
     }
 
-    fn sign(secret: &Self::SecretKey, message: &[u8]) -> Vec<u8> {
+    fn sign(secret: &Self::SecretKey, ctx: &[u8], message: &[u8]) -> Vec<u8> {
         use fips204::traits::Signer;
-        // Empty context string, matching the verifier below.
         // With `std`: FIPS 204 hedged mode, rnd drawn from the OS RNG.
         // Without `std` there is no OS RNG to rely on, so sign in the FIPS 204
         // deterministic mode (rnd = 0^32), which the standard permits. Both
         // produce signatures any verifier accepts; hedged mode is preferred
         // where an RNG exists because it blunts fault and side-channel attacks.
         #[cfg(feature = "std")]
-        let sig = secret.try_sign(message, &[]);
+        let sig = secret.try_sign(message, ctx);
         #[cfg(not(feature = "std"))]
-        let sig = secret.try_sign_with_seed(&[0u8; 32], message, &[]);
+        let sig = secret.try_sign_with_seed(&[0u8; 32], message, ctx);
         sig.expect("ml-dsa sign failed").to_vec()
     }
 
-    fn verify(public_key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    fn verify(public_key: &[u8], ctx: &[u8], message: &[u8], signature: &[u8]) -> bool {
         use fips204::traits::{SerDes, Verifier};
 
         let pk_bytes: [u8; fips204::ml_dsa_65::PK_LEN] = match public_key.try_into() {
@@ -145,7 +183,7 @@ impl SignatureScheme for MlDsa65 {
             Ok(a) => a,
             Err(_) => return false,
         };
-        pk.verify(message, &sig, &[])
+        pk.verify(message, &sig, ctx)
     }
 }
 
@@ -157,9 +195,16 @@ mod tests {
     fn mock_roundtrip() {
         let seed = [7u8; 32];
         let (pk, sk) = MockSig::keygen(&seed);
-        let sig = MockSig::sign(&sk, b"hello");
-        assert!(MockSig::verify(&pk, b"hello", &sig));
-        assert!(!MockSig::verify(&pk, b"hell0", &sig)); // tampered message
-        assert!(!MockSig::verify(&pk, b"hello", b"not-a-sig")); // tampered sig
+        let sig = MockSig::sign(&sk, ctx::BIB, b"hello");
+        assert!(MockSig::verify(&pk, ctx::BIB, b"hello", &sig));
+        assert!(!MockSig::verify(&pk, ctx::BIB, b"hell0", &sig)); // tampered message
+        assert!(!MockSig::verify(&pk, ctx::BIB, b"hello", b"not-a-sig")); // tampered sig
+    }
+
+    #[test]
+    fn contexts_separate_signatures() {
+        let (pk, sk) = MockSig::keygen(&[7u8; 32]);
+        let sig = MockSig::sign(&sk, ctx::BIB, b"m");
+        assert!(!MockSig::verify(&pk, ctx::INCEPTION, b"m", &sig));
     }
 }

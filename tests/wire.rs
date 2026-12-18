@@ -301,7 +301,10 @@ mod carriage {
             assert_eq!(dec.name, bundle.name);
             assert_eq!(dec.self_auth, bundle.self_auth);
             assert_eq!(dec.bib.signature, bundle.bib.signature);
-            assert_eq!(dec.protected_bytes(), bundle.protected_bytes());
+            assert_eq!(
+                dec.protected_bytes(SUITE_MOCK),
+                bundle.protected_bytes(SUITE_MOCK)
+            );
             assert_eq!(verify_binding::<MockSig>(&dec).unwrap(), bundle.source_id);
             assert_eq!(encode_bundle(&dec, SUITE_MOCK), enc, "canonical");
         }

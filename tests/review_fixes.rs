@@ -51,7 +51,7 @@ fn lifted_bcb_does_not_open_under_another_identifier() {
     };
     let mut forged = Sender::new(&m, SourceName::SelfCertifying).send_plain(b"placeholder");
     forged.payload = Payload::Confidential(bcb);
-    forged.bib.signature = m.sign_protected(&forged.protected_bytes());
+    forged.bib.signature = m.sign_protected(&forged.protected_bytes(SUITE_MOCK));
 
     // Binding holds (M really signed it) but the payload must not open.
     let v = rx.accept_at::<MockSig>(&forged, 11).unwrap();

@@ -5,7 +5,7 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::codec;
-use crate::crypto::SignatureScheme;
+use crate::crypto::{ctx, SignatureScheme};
 use crate::identity::NodeId;
 
 /// Why an identifier was revoked. Advisory: the effect is the same.
@@ -151,7 +151,7 @@ impl Bulletin {
     /// Verify this bulletin's signature under a collective root key.
     pub fn verify_signature<S: SignatureScheme>(&self, root_key: &[u8]) -> bool {
         let bytes = Self::signing_bytes(&self.issuer, self.seq, self.expires_at, &self.body);
-        S::verify(root_key, &bytes, &self.signature)
+        S::verify(root_key, ctx::BULLETIN, &bytes, &self.signature)
     }
 }
 
@@ -188,7 +188,7 @@ impl<S: SignatureScheme> Authority<S> {
     fn issue(&mut self, body: BulletinBody, expires_at: u64) -> Bulletin {
         self.seq += 1;
         let bytes = Bulletin::signing_bytes(&self.name, self.seq, expires_at, &body);
-        let signature = S::sign(&self.root_secret, &bytes);
+        let signature = S::sign(&self.root_secret, ctx::BULLETIN, &bytes);
         Bulletin {
             issuer: self.name.clone(),
             seq: self.seq,

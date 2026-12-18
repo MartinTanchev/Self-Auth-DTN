@@ -54,10 +54,7 @@ pub const ADU_BUNDLE: u64 = 1;
 /// Carriage tag: a bulletin ([`encode_bulletin`]).
 pub const ADU_BULLETIN: u64 = 2;
 
-/// Algorithm suite: insecure mock backends (tests only).
-pub const SUITE_MOCK: u64 = 0;
-/// Algorithm suite: ML-DSA-65 signatures, SHA-256 hashing, ML-KEM-1024 KEM.
-pub const SUITE_ML_DSA_65_SHA256: u64 = 1;
+pub use crate::crypto::suite::{ML_DSA_65_SHA256 as SUITE_ML_DSA_65_SHA256, MOCK as SUITE_MOCK};
 
 /// Decoding failures. Deliberately coarse: a decoder that explains exactly what
 /// it disliked is a parsing oracle.

@@ -25,7 +25,7 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::codec;
-use crate::crypto::SignatureScheme;
+use crate::crypto::{ctx, SignatureScheme};
 use crate::identity::{InceptionRecord, NodeId};
 use crate::sha256::sha256;
 
@@ -157,7 +157,12 @@ pub fn validate_chain<S: SignatureScheme>(
     if &node_id != claimed_node_id {
         return Err(VerifyError::NodeIdMismatch);
     }
-    if !S::verify(&inception.first_public_key, &inception_body, inception_sig) {
+    if !S::verify(
+        &inception.first_public_key,
+        ctx::INCEPTION,
+        &inception_body,
+        inception_sig,
+    ) {
         return Err(VerifyError::InceptionSignature);
     }
     // The inception key is the first operational key; it must not also be
@@ -192,7 +197,7 @@ pub fn validate_chain<S: SignatureScheme>(
         let body = ev.body();
         // Signed by the revealed establishment key: possession of the
         // pre-committed successor.
-        if !S::verify(&ev.revealed_public_key, &body, &ev.signature) {
+        if !S::verify(&ev.revealed_public_key, ctx::EVENT, &body, &ev.signature) {
             return Err(VerifyError::EventSignature);
         }
 
@@ -228,8 +233,8 @@ pub fn verify_duplicity<S: SignatureScheme>(a: &KeyEvent, b: &KeyEvent) -> bool 
         && a.event_index == b.event_index
         && a.prior_event_hash == b.prior_event_hash
         && a.revealed_public_key == b.revealed_public_key
-        && S::verify(&a.revealed_public_key, &a.body(), &a.signature)
-        && S::verify(&b.revealed_public_key, &b.body(), &b.signature)
+        && S::verify(&a.revealed_public_key, ctx::EVENT, &a.body(), &a.signature)
+        && S::verify(&b.revealed_public_key, ctx::EVENT, &b.body(), &b.signature)
 }
 
 /// Holder-side identity state: the current operational keypair and the
@@ -271,7 +276,7 @@ impl<S: SignatureScheme> Identity<S> {
         };
         let body = inception.canonical_bytes();
         let node_id = sha256(&body);
-        let inception_sig = S::sign(&sk0, &body);
+        let inception_sig = S::sign(&sk0, ctx::INCEPTION, &body);
 
         Identity {
             node_id,
@@ -334,7 +339,7 @@ impl<S: SignatureScheme> Identity<S> {
 
     /// Sign the bytes covered by a BIB, with the operational key.
     pub fn sign_protected(&self, protected: &[u8]) -> Vec<u8> {
-        S::sign(&self.current_secret, protected)
+        S::sign(&self.current_secret, ctx::BIB, protected)
     }
 
     /// Rotate: reveal the pre-committed establishment key, use it to sign one
@@ -371,7 +376,7 @@ impl<S: SignatureScheme> Identity<S> {
         );
         // Signed by the newly revealed establishment key: only the party
         // holding the pre-committed successor can rotate.
-        let signature = S::sign(&self.next_secret, &body);
+        let signature = S::sign(&self.next_secret, ctx::EVENT, &body);
 
         let event = KeyEvent {
             event_index,

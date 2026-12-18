@@ -213,10 +213,9 @@ in the git log.
 - Theft of the **pre-committed next key** still yields the identifier at
   every receiver that meets the thief's fork first. First-seen logs and
   duplicity evidence make it visible and revocable, not impossible.
-- The BIB covers the source identifier, claimed name and payload digest
-  only: no destination, creation time, sequence number or algorithm suite.
-  There is no replay protection (DTN tolerates duplicates), and the suite is
-  unauthenticated, which is safe only because a receiver runs one backend.
+- The BIB covers the algorithm suite, source identifier, claimed name and
+  payload digest only: no destination, creation time or sequence number.
+  There is no replay protection (DTN tolerates duplicates).
 - A collective cannot distrust a single member of a peer collective; the
   only lever is withdrawing the whole peering.
 - Sending confidentially still needs the destination's KEM key from a
