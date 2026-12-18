@@ -14,7 +14,7 @@ categories = ["cryptography", "network-programming"]
 exclude = ["scenarios/"]
 
 [features]
-default = ["std", "mock"]
+default = ["std"]
 # The library is `no_std` + `alloc` without this feature (embedded BPAs such
 # as uD3TN on bare metal or an RTOS). `std` adds nothing to the protocol; it
 # only lets ML-DSA signing draw hedging randomness from the OS (FIPS 204
@@ -25,10 +25,10 @@ std = ["fips204?/default-rng"]
 # AAP 2.0 client for the uD3TN bundle agent (src/ud3tn), plus the
 # `ud3tn_node` example. See integrations/ud3tn/README.md.
 ud3tn = ["std"]
-# Insecure mock backends (MockSig, MockKem) used by the test suite and the
-# narrated examples. On by default so `cargo test` works out of the box.
-# Production builds should exclude them:
-#   cargo build --no-default-features --features pq
+# Insecure mock backends (MockSig, MockKem) for tests and the narrated
+# examples. Off by default so a dependent cannot ship them by accident; this
+# crate's own tests and examples turn them on through the self
+# dev-dependency below.
 mock = []
 # Real post-quantum backends:
 #   signatures    -> FIPS-204 ML-DSA-65  (`fips204`)
@@ -49,6 +49,10 @@ fips204 = { version = "0.4", optional = true, default-features = false, features
 fips203 = { version = "0.4", optional = true, default-features = false, features = ["ml-kem-1024"] }
 rand_core = { version = "0.6", optional = true, default-features = false }
 rand_chacha = { version = "0.3", optional = true, default-features = false }
+
+[dev-dependencies]
+# The crate's own tests and examples run on the mock backends.
+self-auth-dtn = { path = ".", features = ["mock"] }
 
 [[example]]
 name = "overhead"

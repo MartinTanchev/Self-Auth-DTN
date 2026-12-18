@@ -232,6 +232,7 @@ dependencies = [
  "fips204",
  "rand_chacha",
  "rand_core",
+ "self-auth-dtn",
 ]
 
 [[package]]

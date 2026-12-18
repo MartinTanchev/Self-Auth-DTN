@@ -225,8 +225,9 @@ in the git log.
   cannot check them; checking at every hop needs BPSec in the agent.
 - Without `std`, ML-DSA signs deterministically (FIPS 204 permits it), which
   is more exposed to fault and side-channel attacks than hedged signing.
-- The default backends are insecure mocks, for tests; production builds use
-  `--no-default-features --features pq`.
+- The mock backends are insecure and for tests only. They are off by
+  default (feature `mock`); this crate's tests and examples enable them
+  through a dev-dependency.
 - The AEAD is RustCrypto's `chacha20poly1305` (audited by NCC Group). The
   FIPS 204/203 crates pass NIST vectors but are not independently audited.
   The in-crate SHA-256 hashes public material only.

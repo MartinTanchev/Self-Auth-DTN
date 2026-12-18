@@ -6,8 +6,9 @@
 //! revocation) whenever they arrive; accumulated traffic from a bound sender
 //! is authorized retroactively.
 //!
-//! Mock signature/KEM backends by default (insecure, test-only). Build with
-//! `--features pq` for FIPS-204 ML-DSA-65 and FIPS-203 ML-KEM-1024. The AEAD
+//! Build with `--features pq` for FIPS-204 ML-DSA-65 and FIPS-203
+//! ML-KEM-1024. `--features mock` adds insecure test backends; it is off by
+//! default. The AEAD
 //! is RustCrypto's audited `chacha20poly1305` on every build.
 
 // Unsafe is denied crate-wide. The sole exception is the volatile-write in
