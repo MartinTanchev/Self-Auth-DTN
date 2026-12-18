@@ -718,3 +718,145 @@ fn own_root_cannot_be_replaced_by_bulletin() {
     ));
     assert!(rx.authorization(&n.id(), &n.name).is_ok());
 }
+
+// ---------------------------------------------------------------------------
+// Precedence (0.10): ownership must not depend on bulletin arrival order.
+// ---------------------------------------------------------------------------
+
+fn two_agencies() -> (Authority<Sig>, Authority<Sig>, Receiver<Kem>) {
+    let mut agency_a = Authority::<Sig>::new("agency-a", &[10u8; 32]);
+    let agency_b = Authority::<Sig>::new("agency-b", &[20u8; 32]);
+    let mut rx = receiver_for("agency-a", agency_a.root_public_key());
+    rx.apply_bulletin::<Sig>(&agency_a.announce_peer("agency-b", agency_b.root_public_key()))
+        .unwrap();
+    (agency_a, agency_b, rx)
+}
+
+/// The reverse of `peer_collective_cannot_hijack_membership`: the peer's
+/// claim on one of *our* nodes arrives first. Our own collective's bulletin
+/// still wins when it lands, and the peer's KEM key is never handed out after.
+#[test]
+fn own_collective_outranks_a_peer_that_arrived_first() {
+    let (mut agency_a, mut agency_b, mut rx) = two_agencies();
+    let q = Node::new(1, SourceName::SelfCertifying);
+    let (b_key, _) = Kem::keygen(&[66u8; 32]);
+
+    // B races A's bulletin with a KEM key B controls.
+    assert_eq!(
+        rx.apply_bulletin::<Sig>(&agency_b.announce_member(&q.id(), None, &b_key))
+            .unwrap(),
+        Applied::Member(q.id())
+    );
+    assert_eq!(rx.trust().kem_key_for(&q.id()).unwrap().1, b_key.as_slice());
+
+    // A's own membership arrives: it replaces B's record.
+    assert_eq!(
+        rx.apply_bulletin::<Sig>(&agency_a.announce_member(&q.id(), None, &q.kem_public))
+            .unwrap(),
+        Applied::Member(q.id())
+    );
+    let (_, key) = rx.trust().kem_key_for(&q.id()).unwrap();
+    assert_eq!(key, q.kem_public.as_slice());
+    assert_eq!(
+        rx.authorization(&q.id(), &q.name).unwrap().collective,
+        "agency-a"
+    );
+    let conflicts: Vec<_> = rx.trust().ownership_conflicts().cloned().collect();
+    assert_eq!(
+        conflicts,
+        vec![OwnershipConflict {
+            node_id: q.id(),
+            displaced: "agency-b".to_string()
+        }]
+    );
+
+    // And B cannot take it back, nor revoke it.
+    assert!(matches!(
+        rx.apply_bulletin::<Sig>(&agency_b.announce_member(&q.id(), None, &b_key)),
+        Err(TrustError::MemberOfAnotherCollective { .. })
+    ));
+    assert!(matches!(
+        rx.apply_bulletin::<Sig>(&agency_b.revoke(&q.id(), RevocationReason::Unspecified)),
+        Err(TrustError::MemberOfAnotherCollective { .. })
+    ));
+}
+
+/// Our own collective's revocation blocks whoever owns the record: a peer's
+/// membership, early or late, cannot override it.
+#[test]
+fn own_revocation_is_not_overridden_by_a_peer_membership() {
+    let (mut agency_a, mut agency_b, mut rx) = two_agencies();
+    let q = Node::new(1, SourceName::SelfCertifying);
+
+    // A revokes before any membership has reached this receiver.
+    rx.apply_bulletin::<Sig>(&agency_a.revoke(&q.id(), RevocationReason::KeyCompromise))
+        .unwrap();
+    // B vouches for it afterwards.
+    rx.apply_bulletin::<Sig>(&agency_b.announce_member(&q.id(), None, &q.kem_public))
+        .unwrap();
+    assert_eq!(
+        rx.authorization(&q.id(), &q.name),
+        Err(TrustError::Revoked(RevocationReason::KeyCompromise))
+    );
+    assert!(rx.trust().kem_key_for(&q.id()).is_none());
+
+    // B re-vouching lifts only B's own revocations, never A's.
+    rx.apply_bulletin::<Sig>(&agency_b.announce_member(&q.id(), None, &q.kem_public))
+        .unwrap();
+    assert!(rx.authorization(&q.id(), &q.name).is_err());
+}
+
+/// Our own collective may revoke a peer's member locally: our root is the
+/// one a priori trust.
+#[test]
+fn own_collective_may_revoke_a_peer_member() {
+    let (mut agency_a, mut agency_b, mut rx) = two_agencies();
+    let n = Node::new(3, SourceName::SelfCertifying);
+    rx.apply_bulletin::<Sig>(&agency_b.announce_member(&n.id(), None, &n.kem_public))
+        .unwrap();
+    assert!(rx.authorization(&n.id(), &n.name).is_ok());
+    rx.apply_bulletin::<Sig>(&agency_a.revoke(&n.id(), RevocationReason::Unspecified))
+        .unwrap();
+    assert!(rx.authorization(&n.id(), &n.name).is_err());
+    assert!(rx.trust().kem_key_for(&n.id()).is_none());
+}
+
+/// Two peers claiming one identifier: neither authorizes it or supplies its
+/// KEM key until our own collective settles it or a claimant is withdrawn.
+#[test]
+fn two_peers_claiming_one_node_leave_it_contested() {
+    let mut agency_a = Authority::<Sig>::new("agency-a", &[10u8; 32]);
+    let mut agency_b = Authority::<Sig>::new("agency-b", &[20u8; 32]);
+    let mut agency_c = Authority::<Sig>::new("agency-c", &[30u8; 32]);
+    let mut rx = receiver_for("agency-a", agency_a.root_public_key());
+    for peer in [&agency_b, &agency_c] {
+        rx.apply_bulletin::<Sig>(&agency_a.announce_peer(peer.name(), peer.root_public_key()))
+            .unwrap();
+    }
+    let n = Node::new(4, SourceName::SelfCertifying);
+    let (c_key, _) = Kem::keygen(&[77u8; 32]);
+
+    rx.apply_bulletin::<Sig>(&agency_b.announce_member(&n.id(), None, &n.kem_public))
+        .unwrap();
+    assert_eq!(
+        rx.apply_bulletin::<Sig>(&agency_c.announce_member(&n.id(), None, &c_key))
+            .unwrap(),
+        Applied::Contested(n.id())
+    );
+    assert_eq!(
+        rx.authorization(&n.id(), &n.name),
+        Err(TrustError::Contested {
+            collectives: vec!["agency-b".to_string(), "agency-c".to_string()]
+        })
+    );
+    assert!(rx.trust().kem_key_for(&n.id()).is_none());
+
+    // Withdrawing C settles it in B's favour.
+    rx.apply_bulletin::<Sig>(&agency_a.withdraw_peer("agency-c"))
+        .unwrap();
+    assert!(!rx.trust().is_contested(&n.id()));
+    assert_eq!(
+        rx.authorization(&n.id(), &n.name).unwrap().collective,
+        "agency-b"
+    );
+}

@@ -5,6 +5,22 @@
 //! key -> foreign identifier -> foreign membership bulletin -> foreign root
 //! -> peering bulletin signed by our own root. Peering is deliberately
 //! non-transitive.
+//!
+//! # Precedence
+//!
+//! Bulletins arrive in any order, so who "owns" a membership record cannot
+//! depend on arrival order. The rules:
+//!
+//! - **Our own collective outranks every peer.** Its membership bulletin
+//!   replaces a peer's record for the same identifier (the displaced claim is
+//!   kept in [`TrustStore::ownership_conflicts`]), and its revocation blocks
+//!   whoever owns the record.
+//! - **A peer speaks only for its own members.** It cannot touch a record our
+//!   collective owns, and its revocation blocks only records it owns (or an
+//!   identifier nobody has vouched for yet).
+//! - **Two peers claiming one identifier** leave it *contested*: neither
+//!   record authorizes it or supplies its KEM key until our own collective
+//!   vouches for it or one claimant's peering is withdrawn.
 
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
@@ -12,7 +28,10 @@ use crate::bulletin::{Bulletin, BulletinBody, RevocationReason};
 use crate::crypto::SignatureScheme;
 use crate::identity::NodeId;
 use crate::naming::SourceName;
-use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Ownership conflicts remembered (oldest dropped beyond this).
+pub const MAX_OWNERSHIP_CONFLICTS: usize = 256;
 
 /// Why a bulletin was not accepted, or an authorization failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,8 +50,9 @@ pub enum TrustError {
     StaleSequence { seen: u64, got: u64 },
     /// The bulletin's expiry timestamp has passed.
     Expired,
-    /// The membership was applied, but its `expires_at` has since passed.
-    /// A fresh membership bulletin renews it.
+    /// The membership was applied, but its `expires_at` has since passed, or
+    /// no clock is available to show it has not. A fresh membership bulletin
+    /// renews it.
     MembershipExpired { expired_at: u64 },
     /// The identifier has been revoked.
     Revoked(RevocationReason),
@@ -42,18 +62,20 @@ pub enum TrustError {
     /// Extension-block naming: the bundle claims an ipn number that the
     /// collective did not bind to this identifier.
     IpnBindingMismatch { claimed: u64, vouched: Option<u64> },
-    /// A bulletin tried to assert (membership) or withdraw (revocation) an
-    /// identifier that a *different* collective vouches for. A peer speaks
-    /// only for its own members; it cannot hijack another collective's
-    /// records or substitute their KEM keys.
+    /// A peer tried to assert (membership) or withdraw (revocation) an
+    /// identifier that another collective's record governs. A peer speaks
+    /// only for its own members.
     MemberOfAnotherCollective { collective: String },
+    /// Two or more peer collectives vouch for this identifier. It is not
+    /// authorized, and has no KEM key, until our own collective settles it.
+    Contested { collectives: Vec<String> },
 }
 
 /// What a collective has asserted about a node.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MemberRecord {
     /// The collective that vouched for it. Ownership: only this collective's
-    /// bulletins may update or revoke the record.
+    /// bulletins (or our own collective's) may update or revoke the record.
     pub collective: String,
     /// The ipn node number bound to this identifier, under extension-block
     /// naming.
@@ -64,8 +86,15 @@ pub struct MemberRecord {
     pub kem_keys: BTreeMap<u64, Vec<u8>>,
     /// When this membership lapses (seconds, deployment epoch; 0 = never):
     /// the `expires_at` of the newest membership bulletin applied for it.
-    /// [`TrustStore::authorize_at`] refuses the member after this time.
     pub expires_at: u64,
+}
+
+/// A peer's record that our own collective displaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnershipConflict {
+    pub node_id: NodeId,
+    /// The peer whose record was replaced.
+    pub displaced: String,
 }
 
 /// What a bulletin is *about*, for per-subject freshness tracking.
@@ -99,6 +128,9 @@ struct RevokedEntry {
 pub enum Applied {
     /// A node was recognised as a member.
     Member(NodeId),
+    /// A second peer vouched for a node a first peer already vouched for: the
+    /// node is now contested (see [`TrustError::Contested`]).
+    Contested(NodeId),
     /// A peer collective's root key was learned.
     Peer(String),
     /// A peering was withdrawn: the named collective's root key was removed.
@@ -114,12 +146,17 @@ pub struct TrustStore {
     /// learned from peering bulletins issued by our own collective.
     roots: BTreeMap<String, Vec<u8>>,
     members: BTreeMap<NodeId, MemberRecord>,
-    revoked: BTreeMap<NodeId, RevokedEntry>,
+    /// Standing revocations, at most one per issuer per identifier.
+    revoked: BTreeMap<NodeId, Vec<RevokedEntry>>,
     /// Per identifier, every span [onset, cleared) between a revocation's
     /// stated onset and the re-admission that lifted it. Bundles received in
     /// a span are never promoted: re-admission ends the revocation, not the
     /// suspicion over what arrived while the key was compromised.
     suspect: BTreeMap<NodeId, Vec<(u64, u64)>>,
+    /// Identifiers two or more peers claim, with the claimants.
+    contested: BTreeMap<NodeId, BTreeSet<String>>,
+    /// Peer records our own collective displaced, newest last.
+    conflicts: VecDeque<OwnershipConflict>,
     /// Highest sequence number applied per (issuer, subject), to reject stale
     /// replays without refusing legitimately delayed news about other subjects.
     seen_seq: BTreeMap<(String, SubjectKey), u64>,
@@ -139,28 +176,53 @@ impl TrustStore {
             members: BTreeMap::new(),
             revoked: BTreeMap::new(),
             suspect: BTreeMap::new(),
+            contested: BTreeMap::new(),
+            conflicts: VecDeque::new(),
             seen_seq: BTreeMap::new(),
             peers: BTreeSet::new(),
         }
     }
 
-    /// Apply a bulletin, whenever it happens to arrive, without a clock.
-    /// Equivalent to [`TrustStore::apply_at`] with `now = 0`, meaning expiry
-    /// is not enforced.
+    /// Apply a bulletin, whenever it happens to arrive, without a clock:
+    /// bulletin expiry is not enforced, and a re-admission leaves everything
+    /// from the revocation's onset onward suspect for good.
     pub fn apply<S: SignatureScheme>(&mut self, b: &Bulletin) -> Result<Applied, TrustError> {
-        self.apply_at::<S>(b, 0)
+        self.apply_clock::<S>(b, None)
     }
 
     /// Apply a bulletin at time `now` (seconds, deployment epoch). A bulletin
-    /// with a nonzero `expires_at` in the past is refused.
+    /// with a nonzero `expires_at` before `now` is refused.
     pub fn apply_at<S: SignatureScheme>(
         &mut self,
         b: &Bulletin,
         now: u64,
     ) -> Result<Applied, TrustError> {
+        self.apply_clock::<S>(b, Some(now))
+    }
+
+    /// Whether revocation `e` blocks an identifier whose record is `rec`.
+    fn blocks(&self, e: &RevokedEntry, rec: Option<&MemberRecord>) -> bool {
+        e.issuer == self.own_collective || rec.map(|r| r.collective == e.issuer).unwrap_or(true)
+    }
+
+    fn blocking<'a>(&'a self, node_id: &NodeId) -> impl Iterator<Item = &'a RevokedEntry> + 'a {
+        let rec = self.members.get(node_id);
+        self.revoked
+            .get(node_id)
+            .map(|v| v.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .filter(move |e| self.blocks(e, rec))
+    }
+
+    /// Apply a bulletin with an optional clock.
+    pub fn apply_clock<S: SignatureScheme>(
+        &mut self,
+        b: &Bulletin,
+        now: Option<u64>,
+    ) -> Result<Applied, TrustError> {
         // 1 and 2: do we know the issuer's root key, and is the bulletin really
-        // from them? Checked against a borrowed root; the borrow ends before
-        // any mutation below.
+        // from them?
         {
             let root = self
                 .roots
@@ -172,15 +234,13 @@ impl TrustStore {
         }
 
         // 3. Is it still valid?
-        if b.expires_at != 0 && now > b.expires_at {
-            return Err(TrustError::Expired);
+        if let Some(now) = now {
+            if b.expires_at != 0 && now > b.expires_at {
+                return Err(TrustError::Expired);
+            }
         }
 
-        // 4. Is it fresh *for its subject*? Rejects replaying a
-        // pre-revocation bulletin about the same node, while a delayed
-        // bulletin about a different subject still applies: bulletins
-        // reorder in a DTN, and "valid however late it arrives" has to
-        // survive that.
+        // 4. Is it fresh *for its subject*?
         let subject = (b.issuer.clone(), SubjectKey::of(&b.body));
         if let Some(&seen) = self.seen_seq.get(&subject) {
             if b.seq <= seen {
@@ -188,34 +248,30 @@ impl TrustStore {
             }
         }
 
+        let own = b.issuer == self.own_collective;
         let applied = match &b.body {
             BulletinBody::Peering {
                 peer_name,
                 peer_root_key,
             } => {
                 // No transitivity: only our own collective can extend our trust.
-                if b.issuer != self.own_collective {
+                if !own {
+                    return Err(TrustError::PeeringNotFromOwnCollective(b.issuer.clone()));
+                }
+                // Never a grant or withdrawal naming our own collective: our
+                // root is the one a priori trust, and no bulletin replaces it.
+                if peer_name == &self.own_collective {
                     return Err(TrustError::PeeringNotFromOwnCollective(b.issuer.clone()));
                 }
                 if peer_root_key.is_empty() {
-                    // Withdrawal. Never of our own root.
-                    if peer_name == &self.own_collective {
-                        return Err(TrustError::PeeringNotFromOwnCollective(b.issuer.clone()));
-                    }
+                    // Withdrawal also ends what the peer vouched for. Sequence
+                    // state stays, so old bulletins cannot be replayed back in
+                    // after a re-grant.
                     self.roots.remove(peer_name);
                     self.peers.remove(peer_name);
-                    // Withdrawal also ends what the peer vouched for: its
-                    // member records go, so they no longer authorize nor
-                    // supply KEM keys. Their sequence state stays, so the old
-                    // bulletins cannot be replayed back in after a re-grant.
-                    self.members.retain(|_, r| r.collective != *peer_name);
+                    self.drop_peer_records(peer_name);
                     Applied::PeerWithdrawn(peer_name.clone())
                 } else {
-                    // Never a grant naming our own collective: our root is
-                    // the one a priori trust, and no bulletin replaces it.
-                    if peer_name == &self.own_collective {
-                        return Err(TrustError::PeeringNotFromOwnCollective(b.issuer.clone()));
-                    }
                     // A grant under a different root replaces the peer's
                     // root: records vouched under the old one go with it.
                     let replaced = self
@@ -224,7 +280,7 @@ impl TrustStore {
                         .map(|old| old != peer_root_key)
                         .unwrap_or(false);
                     if replaced {
-                        self.members.retain(|_, r| r.collective != *peer_name);
+                        self.drop_peer_records(peer_name);
                     }
                     self.roots.insert(peer_name.clone(), peer_root_key.clone());
                     self.peers.insert(peer_name.clone());
@@ -238,13 +294,27 @@ impl TrustStore {
                 kem_public_key,
                 kem_epoch,
             } => {
-                // Ownership: a record belongs to the collective that vouched
-                // it. A peer cannot overwrite it (or substitute its KEM key).
                 if let Some(existing) = self.members.get(node_id) {
                     if existing.collective != b.issuer {
-                        return Err(TrustError::MemberOfAnotherCollective {
-                            collective: existing.collective.clone(),
-                        });
+                        if own {
+                            // Our own collective outranks the peer's record.
+                            let displaced = existing.collective.clone();
+                            self.members.remove(node_id);
+                            self.contested.remove(node_id);
+                            self.note_conflict(*node_id, displaced);
+                        } else if existing.collective == self.own_collective {
+                            return Err(TrustError::MemberOfAnotherCollective {
+                                collective: existing.collective.clone(),
+                            });
+                        } else {
+                            // Two peers claim it: contested until settled.
+                            let first = existing.collective.clone();
+                            let set = self.contested.entry(*node_id).or_default();
+                            set.insert(first);
+                            set.insert(b.issuer.clone());
+                            self.seen_seq.insert(subject, b.seq);
+                            return Ok(Applied::Contested(*node_id));
+                        }
                     }
                 }
                 let rec = self
@@ -259,26 +329,28 @@ impl TrustStore {
                 rec.ipn = *ipn;
                 rec.expires_at = b.expires_at;
                 rec.kem_keys.insert(*kem_epoch, kem_public_key.clone());
-                // Re-admission: the per-subject freshness check above proves
-                // this membership was issued *after* any standing revocation
-                // from the same issuer, so that revocation is lifted. A
-                // revocation from a different issuer stands. What arrived
-                // between the stated onset and now stays suspect for good
-                // (see `suspect_spans`); with no clock (`now == 0`) the span
-                // runs to the end of time, so nothing held from the
-                // compromise onward is ever promoted.
-                if self
-                    .revoked
-                    .get(node_id)
-                    .map(|e| e.issuer == b.issuer)
-                    .unwrap_or(false)
-                {
-                    if let Some(entry) = self.revoked.remove(node_id) {
-                        let cleared = if now == 0 { u64::MAX } else { now };
-                        self.suspect
-                            .entry(*node_id)
-                            .or_default()
-                            .push((entry.effective_at, cleared));
+                // Re-admission: the per-subject freshness check proves this
+                // membership was issued *after* any standing revocation from
+                // the same issuer, so that revocation is lifted. Revocations
+                // from other issuers stand. What arrived between the stated
+                // onset and now stays suspect for good; with no clock the span
+                // runs to the end of time.
+                if let Some(entries) = self.revoked.get_mut(node_id) {
+                    let cleared = now.unwrap_or(u64::MAX);
+                    let mut lifted = Vec::new();
+                    entries.retain(|e| {
+                        if e.issuer == b.issuer {
+                            lifted.push((e.effective_at, cleared));
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                    if entries.is_empty() {
+                        self.revoked.remove(node_id);
+                    }
+                    if !lifted.is_empty() {
+                        self.suspect.entry(*node_id).or_default().extend(lifted);
                     }
                 }
                 Applied::Member(*node_id)
@@ -289,25 +361,25 @@ impl TrustStore {
                 reason,
                 effective_at,
             } => {
-                // Ownership: a collective revokes only its own members. (With
-                // no record yet, the revocation stands pre-emptively; if a
-                // different collective later vouches the identifier, its
-                // record outranks a foreign revocation at authorization.)
-                if let Some(rec) = self.members.get(node_id) {
-                    if rec.collective != b.issuer {
-                        return Err(TrustError::MemberOfAnotherCollective {
-                            collective: rec.collective.clone(),
-                        });
+                // A peer revokes only its own members (or, pre-emptively, an
+                // identifier nobody has vouched for). Our own collective
+                // revokes anything.
+                if !own {
+                    if let Some(rec) = self.members.get(node_id) {
+                        if rec.collective != b.issuer {
+                            return Err(TrustError::MemberOfAnotherCollective {
+                                collective: rec.collective.clone(),
+                            });
+                        }
                     }
                 }
-                self.revoked.insert(
-                    *node_id,
-                    RevokedEntry {
-                        reason: *reason,
-                        issuer: b.issuer.clone(),
-                        effective_at: *effective_at,
-                    },
-                );
+                let entries = self.revoked.entry(*node_id).or_default();
+                entries.retain(|e| e.issuer != b.issuer);
+                entries.push(RevokedEntry {
+                    reason: *reason,
+                    issuer: b.issuer.clone(),
+                    effective_at: *effective_at,
+                });
                 Applied::Revoked(*node_id)
             }
         };
@@ -316,19 +388,44 @@ impl TrustStore {
         Ok(applied)
     }
 
-    /// Authorization at time `now`: [`TrustStore::authorize`] plus
-    /// membership expiry. A membership whose `expires_at` is nonzero and
-    /// earlier than `now` is refused with [`TrustError::MembershipExpired`].
-    /// `now == u64::MAX` (no trustworthy clock) refuses every membership that
-    /// has an expiry: fail safe.
+    fn drop_peer_records(&mut self, peer: &str) {
+        self.members.retain(|_, r| r.collective != peer);
+        self.contested.retain(|_, set| {
+            set.remove(peer);
+            set.len() >= 2
+        });
+    }
+
+    fn note_conflict(&mut self, node_id: NodeId, displaced: String) {
+        if self.conflicts.len() >= MAX_OWNERSHIP_CONFLICTS {
+            self.conflicts.pop_front();
+        }
+        self.conflicts
+            .push_back(OwnershipConflict { node_id, displaced });
+    }
+
+    /// Authorization at time `now`: [`TrustStore::authorize`] plus membership
+    /// expiry. A membership whose `expires_at` is nonzero and earlier than
+    /// `now` is refused with [`TrustError::MembershipExpired`].
     pub fn authorize_at(
         &self,
         node_id: &NodeId,
         name: &SourceName,
         now: u64,
     ) -> Result<&MemberRecord, TrustError> {
+        self.authorize_clock(node_id, name, Some(now))
+    }
+
+    /// Authorization with an optional clock. Without one, a membership that
+    /// has an expiry is refused: it cannot be shown to be current (fail safe).
+    pub fn authorize_clock(
+        &self,
+        node_id: &NodeId,
+        name: &SourceName,
+        now: Option<u64>,
+    ) -> Result<&MemberRecord, TrustError> {
         let record = self.authorize(node_id, name)?;
-        if record.expires_at != 0 && now > record.expires_at {
+        if record.expires_at != 0 && now.map(|n| n > record.expires_at).unwrap_or(true) {
             return Err(TrustError::MembershipExpired {
                 expired_at: record.expires_at,
             });
@@ -336,26 +433,20 @@ impl TrustStore {
         Ok(record)
     }
 
-    /// Authorize an identifier that has already had its *binding* verified.
-    /// `name` is how the bundle named its source. No clock, matching
-    /// [`TrustStore::apply`]: membership expiry is not checked; use
-    /// [`TrustStore::authorize_at`] where time is known.
+    /// Authorize an identifier that has already had its *binding* verified,
+    /// ignoring membership expiry. `name` is how the bundle named its source.
     pub fn authorize(
         &self,
         node_id: &NodeId,
         name: &SourceName,
     ) -> Result<&MemberRecord, TrustError> {
-        if let Some(entry) = self.revoked.get(node_id) {
-            // A revocation blocks when it comes from the collective that owns
-            // the record, or when no record exists at all. A foreign
-            // revocation cannot suppress another collective's member.
-            let blocks = match self.members.get(node_id) {
-                Some(rec) => rec.collective == entry.issuer,
-                None => true,
-            };
-            if blocks {
-                return Err(TrustError::Revoked(entry.reason));
-            }
+        if let Some(e) = self.blocking(node_id).next() {
+            return Err(TrustError::Revoked(e.reason));
+        }
+        if let Some(set) = self.contested.get(node_id) {
+            return Err(TrustError::Contested {
+                collectives: set.iter().cloned().collect(),
+            });
         }
 
         let record = self.members.get(node_id).ok_or(TrustError::NotAMember)?;
@@ -373,14 +464,12 @@ impl TrustStore {
     }
 
     /// The newest announced KEM key for a node, with its epoch start, if we
-    /// have been told one. Mirrors the revocation scoping of
-    /// [`TrustStore::authorize`].
+    /// have been told one and the node is neither revoked (by a revocation
+    /// that governs it) nor contested.
     pub fn kem_key_for(&self, node_id: &NodeId) -> Option<(u64, &[u8])> {
         let record = self.members.get(node_id)?;
-        if let Some(entry) = self.revoked.get(node_id) {
-            if record.collective == entry.issuer {
-                return None;
-            }
+        if self.blocking(node_id).next().is_some() || self.contested.contains_key(node_id) {
+            return None;
         }
         record
             .kem_keys
@@ -389,7 +478,7 @@ impl TrustStore {
             .map(|(e, k)| (*e, k.as_slice()))
     }
 
-    /// Whether an identifier is currently revoked.
+    /// Whether any collective has revoked this identifier.
     pub fn is_revoked(&self, node_id: &NodeId) -> bool {
         self.revoked.contains_key(node_id)
     }
@@ -399,28 +488,39 @@ impl TrustStore {
         self.members.contains_key(node_id)
     }
 
-    /// If the identifier is revoked *by the collective whose record governs
-    /// it* (or with no record at all), when the compromise is believed to
-    /// have begun. `Some(0)` means revoked with unknown onset. A foreign
-    /// revocation of another collective's member yields `None`, matching
-    /// [`TrustStore::authorize`].
+    /// The membership record governing an identifier, if any, regardless of
+    /// revocation, expiry or contest.
+    pub fn record(&self, node_id: &NodeId) -> Option<&MemberRecord> {
+        self.members.get(node_id)
+    }
+
+    /// Whether two or more peers claim this identifier.
+    pub fn is_contested(&self, node_id: &NodeId) -> bool {
+        self.contested.contains_key(node_id)
+    }
+
+    /// When the compromise is believed to have begun, over every revocation
+    /// that governs this identifier (the earliest onset wins). `Some(0)`
+    /// means revoked with unknown onset. `None` if nothing governing revokes
+    /// it, matching [`TrustStore::authorize`].
     pub fn revocation_effective_at(&self, node_id: &NodeId) -> Option<u64> {
-        let entry = self.revoked.get(node_id)?;
-        match self.members.get(node_id) {
-            Some(rec) if rec.collective != entry.issuer => None,
-            _ => Some(entry.effective_at),
-        }
+        self.blocking(node_id).map(|e| e.effective_at).min()
     }
 
     /// Spans of receipt time [onset, cleared) recorded when a revocation of
     /// this identifier was lifted by re-admission. Bundles received in any of
-    /// them are excluded from promotion permanently. Onset 0 (unknown) makes
-    /// the span start at the beginning of time.
+    /// them are excluded from promotion permanently.
     pub fn suspect_spans(&self, node_id: &NodeId) -> &[(u64, u64)] {
         self.suspect
             .get(node_id)
             .map(|v| v.as_slice())
             .unwrap_or(&[])
+    }
+
+    /// Peer records our own collective displaced, oldest first: evidence that
+    /// a peer vouched for one of our members.
+    pub fn ownership_conflicts(&self) -> impl Iterator<Item = &OwnershipConflict> {
+        self.conflicts.iter()
     }
 
     /// Collectives whose root keys we hold (our own, plus peers learned).

@@ -54,11 +54,17 @@ changes.
   identifier it accuses (without the path, a node could equivocate in its own
   log and blame someone else).
 
-**Federation.** Peering is another bulletin carrying the other collective's
-root key. Trust is pairwise and does not chain: A trusts B and B trusts C
-does not mean A trusts C. A membership record belongs to the collective that
-vouched for it; a peer can neither overwrite nor revoke another collective's
-members. Withdrawing a peering removes the members that peer vouched for.
+**Federation and precedence.** Peering is another bulletin carrying the
+other collective's root key. Trust is pairwise and does not chain: A trusts B
+and B trusts C does not mean A trusts C. Bulletins arrive in any order, so
+ownership of a membership record cannot depend on arrival order: **our own
+collective outranks every peer** (its membership replaces a peer's record for
+the same identifier, the displaced claim kept as an `OwnershipConflict`; its
+revocation blocks whoever owns the record). A peer speaks only for its own
+members. Two peers claiming one identifier leave it *contested*: not
+authorized and no KEM key until our own collective settles it or a
+claimant's peering is withdrawn. Withdrawing a peering removes the members
+that peer vouched for.
 
 **Revocation and promotion.** Each held bundle is stamped with the
 receiver's own receipt time. A revocation states when the compromise began,
@@ -226,8 +232,8 @@ in the git log.
 - The BIB covers the algorithm suite, source identifier, claimed name and
   payload digest only: no destination, creation time or sequence number.
   There is no replay protection (DTN tolerates duplicates).
-- A collective cannot distrust a single member of a peer collective; the
-  only lever is withdrawing the whole peering.
+- A collective cannot distrust a single member of a peer collective except
+  by revoking it itself; withdrawing the peering is the coarse lever.
 - Sending confidentially still needs the destination's KEM key from a
   bulletin.
 - On uD3TN the security blocks travel inside the payload, so forwarders
