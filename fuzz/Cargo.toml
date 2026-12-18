@@ -1,0 +1,51 @@
+[package]
+name = "self-auth-dtn-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+self-auth-dtn = { path = "..", features = ["mock", "ud3tn"] }
+
+# Not part of the parent workspace.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_bundle"
+path = "fuzz_targets/decode_bundle.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_bulletin"
+path = "fuzz_targets/decode_bulletin.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_self_auth"
+path = "fuzz_targets/decode_self_auth.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "aap2_fields"
+path = "fuzz_targets/aap2_fields.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "receiver"
+path = "fuzz_targets/receiver.rs"
+test = false
+doc = false
+bench = false

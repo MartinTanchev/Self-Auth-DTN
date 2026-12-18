@@ -1,45 +1,48 @@
-# CI for GitLab (D3TN hosts µD3TN on GitLab).
-# Style jobs are allowed to fail so they inform without blocking; the test
-# jobs are the real gate.
+# CI for GitLab (D3TN hosts uD3TN on GitLab). Mirrors .github/workflows/ci.yml:
+# keep the two in step. Every job is a gate.
 
 stages:
   - check
   - test
 
 default:
-  image: rust:latest
+  image: rust:1.97
   before_script:
     - rustc --version && cargo --version
 
-fmt:
+fmt-clippy:
   stage: check
-  allow_failure: true
   script:
-    - rustup component add rustfmt
+    - rustup component add rustfmt clippy
     - cargo fmt --all -- --check
+    - cargo clippy --all-targets --features "pq ud3tn" -- -D warnings
+    - cargo clippy --lib --no-default-features --features pq -- -D warnings
 
-clippy:
+msrv:
   stage: check
-  allow_failure: true
+  image: rust:1.88
   script:
-    - rustup component add clippy
-    - cargo clippy --all-targets
+    - cargo build --all-targets --features "pq ud3tn"
 
 test:
   stage: test
   script:
     - cargo test --all-targets
-
-test-pq:
-  stage: test
-  script:
     - cargo test --all-targets --features pq
+    - cargo test --all-targets --no-default-features --features "mock pq"
+    - cargo test --all-targets --features ud3tn
 
 build-production:
   stage: test
   script:
-    # Prove the production build excludes the insecure mock backends entirely.
+    # The production build excludes the insecure mock backends entirely.
     - cargo build --no-default-features --features pq
+
+bare-metal:
+  stage: test
+  script:
+    - rustup target add thumbv7em-none-eabihf
+    - cargo build --lib --release --no-default-features --features pq --target thumbv7em-none-eabihf
 
 examples:
   stage: test

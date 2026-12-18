@@ -46,3 +46,9 @@ __pycache__/
 *~
 .DS_Store
 Thumbs.db
+
+# cargo-fuzz
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/

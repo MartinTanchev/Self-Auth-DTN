@@ -43,8 +43,8 @@ run 01-tests-mock          $CARGO test --all-targets
 run 02-tests-pq            $CARGO test --all-targets --features pq
 run 03-tests-pq-release    $CARGO test --release --all-targets --features pq
 # no_std + alloc library (std feature off): same suite, deterministic ML-DSA.
-run 06-tests-nostd-mock    $CARGO test --all-targets --no-default-features --features mock
 run 07-tests-nostd-pq      $CARGO test --all-targets --no-default-features --features "mock pq"
+run 08-lmots-reference     python3 integrations/lmots_ref.py
 # Bare-metal build: the real proof that nothing pulls in std. Needs the target:
 #   rustup target add thumbv7em-none-eabihf
 if rustup target list --installed 2>/dev/null | grep -q '^thumbv7em-none-eabihf$'; then
@@ -68,7 +68,7 @@ if [ "${1:-}" = quick ]; then
 fi
 
 # --- hygiene (informational; warnings here are not failures of the work) -----
-run 04-clippy              $CARGO clippy --all-targets --features "pq ud3tn"
+run 04-clippy              $CARGO clippy --all-targets --features "pq ud3tn" -- -D warnings
 run 05-fmt-check           $CARGO fmt --all --check
 
 # --- walkthrough and sizes ---------------------------------------------------
