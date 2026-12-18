@@ -26,7 +26,7 @@ ordinary application over AAP 2.0.
 ## Verified
 
 Run against uD3TN (cloned 2026-11-07) on two local nodes over MTCP, with mock
-crypto and with ML-DSA-65 / ML-KEM-1024: identical results, the expected
+crypto and with ML-DSA-87 / LM-OTS / ML-KEM-1024: identical results, the expected
 summary line on both. `gen_fields.py --check` confirmed all 21 protobuf
 constants against uD3TN's `aap2.proto`, and uD3TN accepts registration with
 the full endpoint EID.
@@ -52,7 +52,7 @@ git clone https://gitlab.com/d3tn/ud3tn.git ~/ud3tn
 cd ~/ud3tn && git submodule update --init --recursive && make posix && make virtualenv
 cd -   # back to self-auth-dtn
 UD3TN_DIR=~/ud3tn ./integrations/ud3tn/run-local.sh          # mock crypto
-UD3TN_DIR=~/ud3tn PQ=1 ./integrations/ud3tn/run-local.sh     # ML-DSA-65 / ML-KEM-1024
+UD3TN_DIR=~/ud3tn PQ=1 ./integrations/ud3tn/run-local.sh     # ML-DSA-87 / LM-OTS / ML-KEM-1024
 ```
 
 Expected last lines:

@@ -15,6 +15,21 @@ the KEM and the AEAD are ideal.
 > seconds; the slowest is about 100 s. Getting there took several
 > restructurings, recorded under "If a proof does not terminate".
 
+> **Not yet modelled (0.10).** The theories describe 0.9. Three changes in
+> 0.10 need model work, each with the shape of a lemma:
+>
+> - `trust.spthy`: let membership and revocation bulletins from any issuer
+>   arrive in any order, and prove that a KEM key a receiver hands out for a
+>   member of its own collective was issued by its own collective
+>   (own-collective precedence), with a `-D=V09` control in which the first
+>   arrival owns the record (must be falsified).
+> - `keylog.spthy`: prove that verified duplicity evidence implies two
+>   signatures by an establishment key of the accused identifier's own log
+>   (evidence carries the path), with a control that drops the path (must be
+>   falsified by an attacker equivocating in its own log).
+> - One-time establishment keys: model the second signature as revealing the
+>   key, and check that forgery is only reachable after duplicity.
+
 ## Running
 
 Tamarin 1.10 (or later) with Maude 3.x. Install via your package manager,
@@ -140,7 +155,7 @@ model is sharp enough to find the flaws that 0.9 fixes.
 
 ## Abstractions and what is not covered
 
-- **Symbolic, not computational.** ML-DSA-65 and ML-KEM-1024 are ideal.
+- **Symbolic, not computational.** ML-DSA, LM-OTS and ML-KEM are ideal.
   Post-quantum security rests on their standard assumptions (EUF-CMA,
   IND-CCA), not on these proofs.
 - **Design, not code.** The models follow the Rust (each file names the
@@ -154,7 +169,8 @@ model is sharp enough to find the flaws that 0.9 fixes.
 - **Not modelled:** `KeyReuse` checks (honest holders use fresh keys),
   bulletin expiry, member-record ownership between collectives, membership
   freshness and revocation in the trust model, link timing, eviction under
-  `MAX_SOURCES`, and duplicity evidence beyond the receiver's refusal.
+  `ReceiverLimits` (`MAX_SOURCES` in 0.9), and duplicity evidence beyond the
+  receiver's refusal.
 - **Time** in the promotion model is one global counter; real receivers
   need clocks that are monotone and close enough to the authority's notion
   of onset.
@@ -166,8 +182,8 @@ model is sharp enough to find the flaws that 0.9 fixes.
   a permanent suspect span. The model still has no re-admission at all, so
   property 5 is proved only for sources that stay revoked; the span rule is
   covered by `tests/promotion_gaps.rs`.
-- **`Receiver::accept` without a clock (property 5).** Now stamps
-  `UNKNOWN_RECEIPT_TIME`, excluded by every revocation, which matches the
+- **`Receiver::accept` without a clock (property 5).** Now records no
+  receipt time (0.9: `UNKNOWN_RECEIPT_TIME`), excluded by every revocation, which matches the
   model's assumption that no unstamped bundle survives one.
 - **Re-keying an epoch (property 7).** The replaced key is now destroyed. The
   model is stricter still (one key per epoch); a re-key in the code amounts to

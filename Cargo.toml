@@ -1,10 +1,10 @@
 [package]
 name = "self-auth-dtn"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
-description = "Self-authenticating node identifiers for the DTN Bundle Protocol (BPSec): KERI-style pre-committed key rotation, DTKA bulletins with federation and revocation, and post-quantum per-bundle keying."
+description = "Self-authenticating node identifiers for the DTN Bundle Protocol (BPSec): KERI-style pre-committed key rotation with hash-based one-time establishment keys, DTKA bulletins with federation and revocation, and post-quantum per-bundle keying."
 repository = "https://github.com/MartinTanchev/Self-Auth-DTN"
 readme = "README.md"
 documentation = "https://docs.rs/self-auth-dtn"
@@ -26,10 +26,10 @@ std = ["fips204?/default-rng", "rand_core/getrandom"]
 # AAP 2.0 client for the uD3TN bundle agent (src/ud3tn), plus the
 # `ud3tn_node` example. See integrations/ud3tn/README.md.
 ud3tn = ["std"]
-# Insecure mock backends (MockSig, MockOts, MockKem) for tests and the narrated
-# examples. Off by default so a dependent cannot ship them by accident; this
-# crate's own tests and examples turn them on through the self
-# dev-dependency below.
+# Insecure mock backends (MockSig, MockOts, MockKem) for tests and the
+# narrated examples. Off by default so a dependent cannot ship them by
+# accident; this crate's own tests and examples turn them on through the
+# self dev-dependency below.
 mock = []
 # Real backends:
 #   operational signatures -> FIPS 204 ML-DSA-87 or ML-DSA-65 (`fips204`)
@@ -45,16 +45,16 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 # Hashing: RustCrypto SHA-2. SHA-384 for identifiers, commitments, the key-log
 # chain and the BIB digest; SHA-256 inside LM-OTS (RFC 8554).
 sha2 = { version = "0.10", default-features = false }
-# Pure-Rust FIPS-204 (ML-DSA) and FIPS-203 (ML-KEM), pulled in only under `pq`.
-# Note: neither crate is independently audited (see README, "Caveats").
-# Default features off: only the parameter set we use, and no OS RNG unless
-# `std` asks for it. Both crates are no_std and allocation-free.
-fips204 = { version = "0.4", optional = true, default-features = false, features = ["ml-dsa-87", "ml-dsa-65"] }
-fips203 = { version = "0.4", optional = true, default-features = false, features = ["ml-kem-1024"] }
 # RNG traits (callers pass a CryptoRngCore for encapsulation) and the seeded
 # ChaCha20 DRBG behind deterministic key generation.
 rand_core = { version = "0.6", default-features = false }
 rand_chacha = { version = "0.3", default-features = false }
+# Pure-Rust FIPS 204 (ML-DSA) and FIPS 203 (ML-KEM), pulled in only under `pq`.
+# Neither crate is independently audited (see README, "Limitations").
+# Default features off: only the parameter set we use, and no OS RNG unless
+# `std` asks for it. Both crates are no_std and allocation-free.
+fips204 = { version = "0.4", optional = true, default-features = false, features = ["ml-dsa-87", "ml-dsa-65"] }
+fips203 = { version = "0.4", optional = true, default-features = false, features = ["ml-kem-1024"] }
 
 [dev-dependencies]
 # The crate's own tests and examples run on the mock backends.
