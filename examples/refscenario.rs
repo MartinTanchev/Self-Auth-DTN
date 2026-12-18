@@ -11,7 +11,7 @@
 //! science cannot simply re-offer what was refused; whatever it cannot hand
 //! over piles up and has to drain through later passes. So links are served
 //! as capacity-limited FIFO queues, one transmitter per source (the fastest
-//! usable link at each instant), and four policies are scored:
+//! usable link at each instant), and five policies are scored:
 //!
 //!   blind                  any foreign next hop accepts at once (insecure floor)
 //!   bulletin-only          a next hop accepts only once it can authorize the
@@ -24,6 +24,10 @@
 //!                          own trust store lists that hop's collective as a
 //!                          peer, i.e. once the sender itself knows of the
 //!                          agreement
+//!   self-auth, prefer      authorization-aware: the source uses a hop it knows
+//!     agreed               is agreed whenever one is reachable within
+//!                          `--patience` hours, and any other hop only when none
+//!                          is; the hop verifies binding and holds as above
 //!
 //! Delivery is measured at the boundary, as in `contactplan`: acceptance by
 //! the first node of another collective. Only flows whose source has no
@@ -49,13 +53,24 @@
 //!
 //! Traffic is sampled into blocks: one block per flow every
 //! max(interval, --sample-min), carrying everything the flow generates in
-//! that span. Every ADU travels as one compact ML-DSA-87 bundle, whose
-//! overhead (key-log reference and BIB) comes from `wire::bundle_overhead`.
-//! Latency is per block, from the start of its span.
+//! that span. Every ADU travels as one bundle and pays the compact per-bundle
+//! overhead computed by `wire::bundle_overhead` for the chosen suite (`--suite
+//! 87|65`): the key-log reference and the BIB. All policies pay it, so the
+//! comparison isolates authorization. The identity material a full bundle
+//! adds on first contact is reported (once per source and hop pair), not
+//! queued: it is kilobytes against gigabytes. Latency is per block, from the
+//! start of its span.
 //!
-//! Not modelled: relay storage limits, the relay-to-ground leg, receive-side
-//! contention, the identity material a full bundle adds on first contact
-//! (once per source and hop pair).
+//! Baselines that need no simulation of their own: pre-distributed keys of
+//! every foreign node give the any-hop schedule but require knowing every
+//! future peer's keys before deployment (impossible for federation agreed
+//! later); trust-on-first-use gives the same schedule but binds whichever key
+//! is presented first, so a first-contact attacker owns the identifier.
+//!
+//! `--sweep` runs a grid (agreement day, suite, load) and prints CSV.
+//!
+//! Not modelled: relay storage limits (peak relay holding is reported), the
+//! relay-to-ground leg, receive-side contention.
 //!
 //! Run with:  cargo run --release --example refscenario
 //!            cargo run --release --example refscenario -- lunar --case federation
@@ -64,9 +79,10 @@
 //! Options:   [lunar|mars|all]  --case federation|cross-support|all
 //!            --peer-day D (10)  --contacts actual|planned (actual)
 //!            --sample-min M (60)  --late orange|blue (orange)  --dir PATH
+//!            --suite 87|65 (87)  --load X (1.0)  --patience H (24)  --sweep
 
 use self_auth_dtn::prelude::*;
-use self_auth_dtn::wire::{bundle_overhead, PQ_SIZES};
+use self_auth_dtn::wire::{bundle_overhead, SuiteSizes, PQ65_SIZES, PQ_SIZES};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -77,9 +93,18 @@ type Kem = MockKem;
 const HOUR: f64 = 3600.0;
 const DAY: f64 = 24.0 * HOUR;
 
-/// Per-bundle overhead of a compact ML-DSA-87 bundle carrying `adu` bytes.
-fn steady_overhead(adu: f64) -> f64 {
-    bundle_overhead(&PQ_SIZES, 0, false, 0, adu as usize, false) as f64
+/// Print unless the run is quiet (sweeps).
+macro_rules! say {
+    ($o:expr) => {
+        if !$o.quiet {
+            println!()
+        }
+    };
+    ($o:expr, $($t:tt)*) => {
+        if !$o.quiet {
+            println!($($t)*)
+        }
+    };
 }
 
 const VERSION: &str = "v1.0.1";
@@ -650,13 +675,15 @@ enum Policy {
     BulletinOnly,
     SelfAuthAny,
     SelfAuthAgreed,
+    SelfAuthPrefer,
 }
 
-const POLICIES: [Policy; 4] = [
+const POLICIES: [Policy; 5] = [
     Policy::Blind,
     Policy::BulletinOnly,
     Policy::SelfAuthAny,
     Policy::SelfAuthAgreed,
+    Policy::SelfAuthPrefer,
 ];
 
 impl Policy {
@@ -666,10 +693,23 @@ impl Policy {
             Policy::BulletinOnly => "bulletin-only",
             Policy::SelfAuthAny => "self-auth, any hop",
             Policy::SelfAuthAgreed => "self-auth, agreed hop",
+            Policy::SelfAuthPrefer => "self-auth, prefer agreed",
+        }
+    }
+    fn short(self) -> &'static str {
+        match self {
+            Policy::Blind => "blind",
+            Policy::BulletinOnly => "bull-only",
+            Policy::SelfAuthAny => "sa-any",
+            Policy::SelfAuthAgreed => "sa-agreed",
+            Policy::SelfAuthPrefer => "sa-prefer",
         }
     }
     fn holds(self) -> bool {
-        matches!(self, Policy::SelfAuthAny | Policy::SelfAuthAgreed)
+        matches!(
+            self,
+            Policy::SelfAuthAny | Policy::SelfAuthAgreed | Policy::SelfAuthPrefer
+        )
     }
 }
 
@@ -902,11 +942,14 @@ fn fmt_bytes(b: f64) -> String {
     }
 }
 
-fn print_table(rows: &[(Policy, &Stats)]) {
-    println!("  policy                  delivered  expired  open      mean     median        p90        max");
+fn print_table(rows: &[(Policy, &Stats)], quiet: bool) {
+    if quiet {
+        return;
+    }
+    println!("  policy                    delivered  expired  open      mean     median        p90        max");
     for (p, s) in rows {
         println!(
-            "  {:<23} {:>9}  {:>7}  {:>4}  {:>8}  {:>9}  {:>9}  {:>9}",
+            "  {:<25} {:>9}  {:>7}  {:>4}  {:>8}  {:>9}  {:>9}  {:>9}",
             p.name(),
             s.latencies.len(),
             s.expired,
@@ -925,6 +968,28 @@ struct Opts {
     sample: f64,
     /// Overrides the spec's late provider in `cross-support`.
     late: Option<String>,
+    /// Algorithm-suite sizes for the per-bundle overhead.
+    suite: SuiteSizes,
+    suite_name: &'static str,
+    /// Scale factor on every flow's ADU size.
+    load: f64,
+    /// `prefer agreed`: how long (hours) a source waits for an agreed hop
+    /// before using another.
+    patience: f64,
+    /// Sweep mode: print nothing, return the summary.
+    quiet: bool,
+}
+
+/// One policy's summary for a sweep row.
+struct Summary {
+    policy: Policy,
+    win_blocks: usize,
+    win_delivered: usize,
+    win_expired: usize,
+    win_mean_h: f64,
+    all_mean_h: f64,
+    peak_backlog: f64,
+    peak_held: f64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -933,7 +998,7 @@ enum Case {
     CrossSupport,
 }
 
-fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
+fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
     let n = sc.nodes.len();
     let t_peer = o.peer_day * DAY;
     let org_of = |i: usize| sc.nodes[i].org;
@@ -958,8 +1023,12 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
         }
     };
 
-    println!("==============================================================");
-    println!(
+    say!(
+        o,
+        "=============================================================="
+    );
+    say!(
+        o,
         "scenario: {} {} ({} contacts), case: {}, agreement day {}",
         spec.title,
         VERSION,
@@ -971,9 +1040,12 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
         },
         o.peer_day
     );
-    println!("==============================================================");
+    say!(
+        o,
+        "=============================================================="
+    );
     for note in &sc.notes {
-        println!("note: {}", note);
+        say!(o, "note: {}", note);
     }
 
     // ---- topology and boundary sources ---------------------------------------
@@ -993,7 +1065,8 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
         .iter()
         .filter(|c| org_of(c.from) != org_of(c.to))
         .count();
-    println!(
+    say!(
+        o,
         "{} nodes in {} collectives, {:.1} days, {} directional contacts ({} cross-collective)",
         n,
         spec.orgs.len(),
@@ -1009,9 +1082,15 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
         } else {
             "infrastructure, pre-peered with missions".to_string()
         };
-        println!("  {:<19} {:<30} {}", g.name, g.members.join(" "), peering);
+        say!(
+            o,
+            "  {:<19} {:<30} {}",
+            g.name,
+            g.members.join(" "),
+            peering
+        );
     }
-    println!();
+    say!(o);
 
     // ---- collectives, identities, bulletins ----------------------------------
     let mut auth: Vec<Authority<Sig>> = spec
@@ -1138,10 +1217,20 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
     // ---- traffic --------------------------------------------------------------
     let mut jobs: Vec<Job> = Vec::new();
     let mut excluded: Vec<&str> = Vec::new();
-    println!("flows scored (every next hop of the source is in another collective)");
-    println!(
+    say!(
+        o,
+        "flows scored (every next hop of the source is in another collective)"
+    );
+    say!(
+        o,
         "  {:<34} {:>7} {:>6} {:>7} {:>9} {:>5} {:>8}  first-hop links",
-        "flow", "ADU B", "every", "blocks", "rate", "TTL", "sig/ADU"
+        "flow",
+        "ADU B",
+        "every",
+        "blocks",
+        "rate",
+        "TTL",
+        "sig/ADU"
     );
     for f in &sc.flows {
         if !boundary_src[f.src] {
@@ -1149,7 +1238,9 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             continue;
         }
         let step = f.interval.max(o.sample);
-        let per_block = step / f.interval * (f.adu + steady_overhead(f.adu));
+        let adu = (f.adu * o.load).round();
+        let ovh = bundle_overhead(&o.suite, 0, false, 0, adu as usize, false) as f64;
+        let per_block = step / f.interval * (adu + ovh);
         let mut t = f.start;
         let mut count = 0;
         while t < f.end && t < sc.horizon {
@@ -1180,30 +1271,52 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             .collect();
         links.sort();
         links.dedup();
-        println!(
+        say!(
+            o,
             "  {:<34} {:>7} {:>5}s {:>7} {:>9} {:>3} d {:>7.1}%  {}{}",
             f.info,
-            f.adu as u64,
+            adu as u64,
             f.interval,
             count,
-            rate_str((f.adu + steady_overhead(f.adu)) * 8.0 / f.interval),
+            rate_str((adu + ovh) * 8.0 / f.interval),
             f.ttl / DAY,
-            steady_overhead(f.adu) / f.adu * 100.0,
+            ovh / adu * 100.0,
             links.join(", "),
             if f.ttl_filled { "  (ttl filled)" } else { "" }
         );
     }
-    println!(
-        "  one block per flow every max(interval, {} min); rate includes the compact ML-DSA-87 bundle overhead",
-        o.sample / 60.0
+    say!(
+        o,
+        "  one block per flow every max(interval, {} min); rate includes the compact bundle overhead ({})",
+        o.sample / 60.0,
+        o.suite_name
     );
+    {
+        let full = bundle_overhead(&o.suite, 0, true, 12, 1, false) as f64;
+        let compact = bundle_overhead(&o.suite, 0, false, 12, 1, false) as f64;
+        let pairs: HashSet<(usize, usize)> = sources
+            .iter()
+            .flat_map(|&s| out[s].iter().map(move |&ci| (s, ci)))
+            .map(|(s, ci)| (s, sc.contacts[ci].to))
+            .collect();
+        let total: f64 = jobs.iter().map(|j| j.bytes).sum();
+        say!(
+            o,
+            "  first-contact identity material: +{} once per (source, hop) pair; {} pairs, {} in all, against {} of traffic",
+            fmt_bytes(full - compact),
+            pairs.len(),
+            fmt_bytes((full - compact) * pairs.len() as f64),
+            fmt_bytes(total)
+        );
+    }
     if !excluded.is_empty() {
-        println!(
+        say!(
+            o,
             "  excluded, no trust boundary at the first hop: {}",
             excluded.join("; ")
         );
     }
-    println!();
+    say!(o);
 
     // ---- serve each source under each policy ---------------------------------
     let mut fate: HashMap<Policy, Vec<Fate>> = HashMap::new();
@@ -1219,22 +1332,47 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
                 continue;
             }
             order.sort_by(|&a, &b| jobs[a].created.total_cmp(&jobs[b].created).then(a.cmp(&b)));
+            // Stretches during which the source knows a hop is agreed.
+            let agreed: Vec<(f64, f64)> = out[s]
+                .iter()
+                .map(|&ci| {
+                    let c = &sc.contacts[ci];
+                    (c.start.max(known_time(s, c.to)), c.end)
+                })
+                .filter(|(a, e)| a < e)
+                .collect();
+            let patience = o.patience * HOUR;
+            let agreed_soon = |t: f64| agreed.iter().any(|&(a, e)| a <= t + patience && e > t);
+            let seg = |c: &Contact, t0: f64, t1: f64| Seg {
+                t0,
+                t1,
+                rate: c.rate,
+                delay: c.delay,
+                relay: c.to,
+            };
             let cands: Vec<Seg> = out[s]
                 .iter()
-                .filter_map(|&ci| {
+                .flat_map(|&ci| {
                     let c = &sc.contacts[ci];
-                    let from = match p {
-                        Policy::Blind | Policy::SelfAuthAny => c.start,
-                        Policy::BulletinOnly => c.start.max(auth_time(c.to, s)),
-                        Policy::SelfAuthAgreed => c.start.max(known_time(s, c.to)),
-                    };
-                    (from < c.end).then_some(Seg {
-                        t0: from,
-                        t1: c.end,
-                        rate: c.rate,
-                        delay: c.delay,
-                        relay: c.to,
-                    })
+                    let known = c.start.max(known_time(s, c.to));
+                    let mut v = Vec::new();
+                    match p {
+                        Policy::Blind | Policy::SelfAuthAny => v.push(seg(c, c.start, c.end)),
+                        Policy::BulletinOnly => {
+                            v.push(seg(c, c.start.max(auth_time(c.to, s)), c.end))
+                        }
+                        Policy::SelfAuthAgreed => v.push(seg(c, known, c.end)),
+                        Policy::SelfAuthPrefer => {
+                            // The agreed part, always; the part before the
+                            // sender knows of an agreement only if no agreed
+                            // hop is reachable within the patience.
+                            v.push(seg(c, known, c.end));
+                            if c.start < known && !agreed_soon(c.start) {
+                                v.push(seg(c, c.start, known.min(c.end)));
+                            }
+                        }
+                    }
+                    v.into_iter().filter(|g| g.t0 < g.t1)
                 })
                 .collect();
             let segs = single_radio(&cands);
@@ -1315,8 +1453,14 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
     }
 
     // ---- windows per (receiver, sender) ----------------------------------------
-    println!("per (receiver <- sender): first contact, when the sender knows of the agreement,");
-    println!("when the receiver can authorize; 'lag' is the window an agreed-hop sender can use");
+    say!(
+        o,
+        "per (receiver <- sender): first contact, when the sender knows of the agreement,"
+    );
+    say!(
+        o,
+        "when the receiver can authorize; 'lag' is the window an agreed-hop sender can use"
+    );
     let mut first_contact: BTreeMap<(usize, usize), f64> = BTreeMap::new();
     for c in &sc.contacts {
         if boundary_src[c.from] && org_of(c.to) != org_of(c.from) {
@@ -1331,9 +1475,14 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             "never".to_string()
         }
     };
-    println!(
+    say!(
+        o,
         "  {:<15} {:>14} {:>12} {:>14} {:>10}",
-        "pair", "first contact", "sender knows", "receiver auth", "lag"
+        "pair",
+        "first contact",
+        "sender knows",
+        "receiver auth",
+        "lag"
     );
     for (&(r, s), &fc) in &first_contact {
         let (k, a) = (known_time(s, r), auth_time(r, s));
@@ -1342,7 +1491,8 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
         } else {
             "0".to_string()
         };
-        println!(
+        say!(
+            o,
             "  {:<15} {:>14} {:>12} {:>14} {:>10}",
             format!("{} <- {}", sc.nodes[r].label, sc.nodes[s].label),
             format!("day {}", day(fc)),
@@ -1351,7 +1501,7 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             lag
         );
     }
-    println!();
+    say!(o);
 
     // ---- summary ------------------------------------------------------------
     let stats = |sel: &dyn Fn(usize) -> bool, p: Policy| -> Stats {
@@ -1369,7 +1519,8 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
         .map(|&p| stats(&|j| in_window[j], p))
         .collect();
     let n_win = in_window.iter().filter(|&&w| w).count();
-    println!(
+    say!(
+        o,
         "all {} blocks, latency to acceptance at the boundary",
         jobs.len()
     );
@@ -1379,9 +1530,11 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             .zip(all.iter())
             .map(|(&p, s)| (p, s))
             .collect::<Vec<_>>(),
+        o.quiet,
     );
-    println!();
-    println!(
+    say!(o);
+    say!(
+        o,
         "the {} blocks that reached a hop not yet able to authorize the source (in window)",
         n_win
     );
@@ -1391,65 +1544,70 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             .zip(win.iter())
             .map(|(&p, s)| (p, s))
             .collect::<Vec<_>>(),
+        o.quiet,
     );
-    println!();
+    say!(o);
 
-    println!("by source: in-window mean latency | peak backlog at the source | peak held at the boundary");
-    println!(
-        "  {:<6} {:>6}   {:>9} {:>9} {:>9} {:>9}   {:>9} {:>9} {:>9} {:>9}   {:>9} {:>9}",
-        "source",
-        "blocks",
-        "blind",
-        "bull-only",
-        "sa-any",
-        "sa-agreed",
-        "blind",
-        "bull-only",
-        "sa-any",
-        "sa-agreed",
-        "sa-any",
-        "sa-agreed"
+    say!(
+        o,
+        "by source: in-window mean latency | peak backlog at the source | peak held at the boundary"
     );
+    let holding: Vec<(usize, Policy)> = POLICIES
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.holds())
+        .map(|(i, p)| (i, *p))
+        .collect();
+    let mut head = format!("  {:<6} {:>6}  ", "source", "blocks");
+    for p in POLICIES {
+        head += &format!(" {:>9}", p.short());
+    }
+    head += "  ";
+    for p in POLICIES {
+        head += &format!(" {:>9}", p.short());
+    }
+    head += "  ";
+    for (_, p) in &holding {
+        head += &format!(" {:>9}", p.short());
+    }
+    say!(o, "{}", head);
     for &s in &sources {
         let k = (0..jobs.len())
             .filter(|&j| jobs[j].src == s && in_window[j])
             .count();
-        let lat: Vec<String> = POLICIES
-            .iter()
-            .map(|&p| {
-                let st = stats(&|j| jobs[j].src == s && in_window[j], p);
-                if k == 0 {
-                    "-".to_string()
-                } else {
-                    fmt_dur(st.mean())
-                }
-            })
-            .collect();
-        let pk: Vec<String> = (0..4)
-            .map(|pi| fmt_bytes(peak_src.get(&(s, pi)).copied().unwrap_or(0.0)))
-            .collect();
-        let hd: Vec<String> = (2..4)
-            .map(|pi| fmt_bytes(peak_held.get(&(s, pi)).copied().unwrap_or(0.0)))
-            .collect();
-        println!(
-            "  {:<6} {:>6}   {:>9} {:>9} {:>9} {:>9}   {:>9} {:>9} {:>9} {:>9}   {:>9} {:>9}",
-            sc.nodes[s].label,
-            k,
-            lat[0],
-            lat[1],
-            lat[2],
-            lat[3],
-            pk[0],
-            pk[1],
-            pk[2],
-            pk[3],
-            hd[0],
-            hd[1]
-        );
+        let mut line = format!("  {:<6} {:>6}  ", sc.nodes[s].label, k);
+        for &p in &POLICIES {
+            let st = stats(&|j| jobs[j].src == s && in_window[j], p);
+            let cell = if k == 0 {
+                "-".to_string()
+            } else {
+                fmt_dur(st.mean())
+            };
+            line += &format!(" {:>9}", cell);
+        }
+        line += "  ";
+        for pi in 0..POLICIES.len() {
+            line += &format!(
+                " {:>9}",
+                fmt_bytes(peak_src.get(&(s, pi)).copied().unwrap_or(0.0))
+            );
+        }
+        line += "  ";
+        for (pi, _) in &holding {
+            line += &format!(
+                " {:>9}",
+                fmt_bytes(peak_held.get(&(s, *pi)).copied().unwrap_or(0.0))
+            );
+        }
+        say!(o, "{}", line);
     }
-    println!();
+    say!(o);
 
-    for p in [Policy::SelfAuthAny, Policy::SelfAuthAgreed] {
+    for p in [
+        Policy::SelfAuthAny,
+        Policy::SelfAuthAgreed,
+        Policy::SelfAuthPrefer,
+    ] {
         let (mut earlier, mut same, mut later) = (Vec::new(), 0usize, Vec::new());
         let (mut only_sa, mut only_bo) = (0usize, 0usize);
         for (fs, fb) in fate[&p].iter().zip(fate[&Policy::BulletinOnly].iter()) {
@@ -1482,18 +1640,26 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
                 fmt_dur(*v.last().unwrap())
             )
         };
-        println!("{} vs bulletin-only, per block", p.name());
-        println!(
+        say!(o, "{} vs bulletin-only, per block", p.name());
+        say!(
+            o,
             "  earlier ....... {:>6}{}",
             earlier.len(),
             summ(&mut earlier)
         );
-        println!("  same time ..... {:>6}", same);
-        println!("  later ......... {:>6}{}", later.len(), summ(&mut later));
+        say!(o, "  same time ..... {:>6}", same);
+        say!(
+            o,
+            "  later ......... {:>6}{}",
+            later.len(),
+            summ(&mut later)
+        );
         if only_sa + only_bo > 0 {
-            println!(
+            say!(
+                o,
                 "  delivered only under self-auth {}, only under bulletin-only {}",
-                only_sa, only_bo
+                only_sa,
+                only_bo
             );
         }
     }
@@ -1515,17 +1681,19 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             never += 1;
         }
     }
-    println!(
+    say!(
+        o,
         "promotion check (real receivers, any-hop path): {} bundles accepted while unauthorized; {} promotable across {} pairs{}",
         held_at_accept,
         promoted,
         pairs_ok,
         if never > 0 { format!(", {} pairs never authorized within the plan", never) } else { String::new() }
     );
-    println!();
+    say!(o);
 
     // ---- latency CDF, pgfplots-ready ------------------------------------------
-    println!(
+    say!(
+        o,
         "latency CDF over the {} in-window blocks (days, fraction delivered), for pgfplots",
         n_win
     );
@@ -1541,9 +1709,30 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             pts.iter()
                 .map(|(d, f)| format!("({:.1},{:.3})", *d as f64 / 10.0, f)),
         );
-        println!("  {}: {}", p.name(), line.join(" "));
+        say!(o, "  {}: {}", p.name(), line.join(" "));
     }
-    println!();
+    say!(o);
+
+    POLICIES
+        .iter()
+        .enumerate()
+        .map(|(pi, &p)| Summary {
+            policy: p,
+            win_blocks: n_win,
+            win_delivered: win[pi].latencies.len(),
+            win_expired: win[pi].expired,
+            win_mean_h: win[pi].mean(),
+            all_mean_h: all[pi].mean(),
+            peak_backlog: sources
+                .iter()
+                .map(|&s| peak_src.get(&(s, pi)).copied().unwrap_or(0.0))
+                .fold(0.0, f64::max),
+            peak_held: sources
+                .iter()
+                .map(|&s| peak_held.get(&(s, pi)).copied().unwrap_or(0.0))
+                .fold(0.0, f64::max),
+        })
+        .collect()
 }
 
 fn rate_str(bps: f64) -> String {
@@ -1559,7 +1748,8 @@ fn rate_str(bps: f64) -> String {
 fn usage() -> ! {
     eprintln!(
         "usage: refscenario [lunar|mars|all] [--case federation|cross-support|all] [--peer-day D] \
-         [--contacts actual|planned] [--sample-min M] [--late orange|blue] [--dir PATH]"
+         [--contacts actual|planned] [--sample-min M] [--late orange|blue] [--dir PATH] \
+         [--suite 87|65] [--load X] [--patience H] [--sweep]"
     );
     std::process::exit(2)
 }
@@ -1572,7 +1762,13 @@ fn main() {
         contacts: "actual".into(),
         sample: HOUR,
         late: None,
+        suite: PQ_SIZES,
+        suite_name: "ML-DSA-87",
+        load: 1.0,
+        patience: 24.0,
+        quiet: false,
     };
+    let mut sweep = false;
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scenarios")
         .join("ccsds");
@@ -1607,13 +1803,30 @@ fn main() {
                 dir = PathBuf::from(val(i));
                 i += 1;
             }
+            "--suite" => {
+                (opts.suite, opts.suite_name) = match val(i).as_str() {
+                    "87" => (PQ_SIZES, "ML-DSA-87"),
+                    "65" => (PQ65_SIZES, "ML-DSA-65"),
+                    _ => usage(),
+                };
+                i += 1;
+            }
+            "--load" => {
+                opts.load = num(i);
+                i += 1;
+            }
+            "--patience" => {
+                opts.patience = num(i);
+                i += 1;
+            }
+            "--sweep" => sweep = true,
             "-h" | "--help" => usage(),
             s if !s.starts_with('-') => which = s.to_string(),
             _ => usage(),
         }
         i += 1;
     }
-    if !(opts.sample > 0.0 && opts.peer_day >= 0.0) {
+    if !(opts.sample > 0.0 && opts.peer_day >= 0.0 && opts.load > 0.0 && opts.patience >= 0.0) {
         usage();
     }
     let contacts_file = match opts.contacts.as_str() {
@@ -1638,6 +1851,10 @@ fn main() {
         _ => usage(),
     };
 
+    if sweep {
+        run_sweep(&dir, &specs, &cases, contacts_file, &opts);
+        return;
+    }
     println!("\"DTN Reference Scenarios\" by CCSDS, CC BY 4.0 (scenarios/ccsds/README.md)\n");
     for spec in specs {
         let sc = match load(&dir, spec, contacts_file) {
@@ -1649,6 +1866,75 @@ fn main() {
         };
         for &c in &cases {
             run(spec, &sc, c, &opts);
+        }
+    }
+}
+
+/// Sensitivity sweep: agreement day x suite x load x late provider, one CSV
+/// row per policy. In-window means are over the blocks that reached a hop not
+/// yet able to authorize their source.
+fn run_sweep(dir: &Path, specs: &[&Spec], cases: &[Case], contacts_file: &str, base: &Opts) {
+    println!(
+        "scenario,case,late,peer_day,suite,load,patience_h,policy,win_blocks,win_delivered,\
+         win_expired,win_mean_h,all_mean_h,peak_backlog_B,peak_held_B"
+    );
+    for spec in specs {
+        let sc = match load(dir, spec, contacts_file) {
+            Ok(sc) => sc,
+            Err(e) => {
+                eprintln!("{}: {}", spec.key, e);
+                std::process::exit(1)
+            }
+        };
+        for &case in cases {
+            let lates: Vec<Option<String>> = match case {
+                Case::Federation => vec![None],
+                Case::CrossSupport => vec![Some("orange".into()), Some("blue".into())],
+            };
+            for late in lates {
+                for peer_day in [1.0, 3.0, 5.0, 10.0, 15.0] {
+                    for (suite, suite_name) in [(PQ65_SIZES, "ML-DSA-65"), (PQ_SIZES, "ML-DSA-87")]
+                    {
+                        for load in [0.5, 0.75, 1.0, 1.15] {
+                            let o = Opts {
+                                peer_day,
+                                contacts: base.contacts.clone(),
+                                sample: base.sample,
+                                late: late.clone(),
+                                suite,
+                                suite_name,
+                                load,
+                                patience: base.patience,
+                                quiet: true,
+                            };
+                            for s in run(spec, &sc, case, &o) {
+                                println!(
+                                    "{},{},{},{},{},{},{},{},{},{},{},{:.2},{:.2},{:.0},{:.0}",
+                                    spec.key,
+                                    if case == Case::Federation {
+                                        "federation"
+                                    } else {
+                                        "cross-support"
+                                    },
+                                    late.as_deref().unwrap_or("-"),
+                                    peer_day,
+                                    suite_name,
+                                    load,
+                                    o.patience,
+                                    s.policy.short(),
+                                    s.win_blocks,
+                                    s.win_delivered,
+                                    s.win_expired,
+                                    s.win_mean_h,
+                                    s.all_mean_h,
+                                    s.peak_backlog,
+                                    s.peak_held
+                                );
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
