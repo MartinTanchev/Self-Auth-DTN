@@ -5,7 +5,9 @@ edition = "2021"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
 description = "Self-authenticating node identifiers for the DTN Bundle Protocol (BPSec): KERI-style pre-committed key rotation, DTKA bulletins with federation and revocation, and post-quantum per-bundle keying."
-repository = "https://example.com/self-auth-dtn"
+repository = "https://github.com/MartinTanchev/Self-Auth-DTN"
+readme = "README.md"
+documentation = "https://docs.rs/self-auth-dtn"
 keywords = ["dtn", "bpsec", "bundle-protocol", "post-quantum", "identity"]
 categories = ["cryptography", "network-programming"]
 # CCSDS reference scenario data is CC BY 4.0, used only by an example.

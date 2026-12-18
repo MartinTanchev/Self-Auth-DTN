@@ -32,8 +32,8 @@ use crate::sha256::sha256;
 /// Maximum rotation events a key log may carry. Every event costs one
 /// signature verification per bundle and up to ~7 kB on the wire, so an
 /// unbounded log is a CPU and memory lever for anyone who can mint an
-/// identifier. 64 rotations is decades of monthly rotation; past it, the
-/// holder re-incepts.
+/// identifier. 64 rotations is 5 years of monthly rotation or 16 years of
+/// quarterly; past it, the holder re-incepts.
 pub const MAX_KEY_EVENTS: usize = 64;
 
 /// A single rotation event.
