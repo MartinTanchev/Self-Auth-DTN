@@ -91,8 +91,18 @@ impl KeyEvent {
     }
 }
 
+/// Which key log signed a bundle: its length and the hash of its newest event
+/// (the node identifier when there are no rotations). Carried by every
+/// bundle and covered by the BIB, so a compact bundle that omits the identity
+/// material still names exactly one key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LogRef {
+    pub len: u32,
+    pub head: Digest,
+}
+
 /// The identity material: everything a verifier needs to establish binding
-/// with nothing in hand, carried in every bundle.
+/// with nothing in hand. Carried in full bundles, omitted from compact ones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SelfAuthBlock {
     pub inception: InceptionRecord,
@@ -101,6 +111,16 @@ pub struct SelfAuthBlock {
     /// The current operational key, in full. Checked against the newest
     /// commitment (or equal to the inception key), never trusted blindly.
     pub current_public_key: Vec<u8>,
+}
+
+impl SelfAuthBlock {
+    /// The [`LogRef`] this material describes (not validated).
+    pub fn log_ref(&self, node_id: &NodeId) -> LogRef {
+        LogRef {
+            len: self.rotations.len() as u32,
+            head: self.rotations.last().map(|e| e.hash()).unwrap_or(*node_id),
+        }
+    }
 }
 
 /// Reasons chain validation (or acceptance) can fail.
@@ -126,6 +146,8 @@ pub enum VerifyError {
     KeyLogTooLong,
     /// The presented operational key does not match the newest commitment.
     CurrentKeyMismatch,
+    /// The bundle's [`LogRef`] does not describe the material it carries.
+    LogRefMismatch,
     /// The BIB signature over the bundle did not verify (wrong key, tampered
     /// bundle, or a different algorithm suite).
     BibSignature,
@@ -135,12 +157,16 @@ pub enum VerifyError {
     StaleKeyLog,
     /// The presented key log conflicts with the one this receiver first saw
     /// for this identifier. Proof that an establishment key was used twice,
-    /// by a thief or by the holder. The receiver keeps its first-seen log and
-    /// records checkable evidence (`verify::Receiver::duplicity`).
+    /// by a thief or by the holder. The receiver keeps its first-seen log and,
+    /// where it holds the full log, records checkable evidence.
     Duplicity,
     /// The bundle claims an ipn node number different from the one committed
     /// in its own inception record.
     IpnCommitmentMismatch,
+    /// A compact bundle (no identity material) names a key log this receiver
+    /// does not hold. The bundle is kept pending until full material for the
+    /// source arrives (see `Receiver::retry_pending`).
+    MaterialRequired,
 }
 
 /// The state a valid chain ends in.
@@ -154,6 +180,15 @@ pub struct ChainState {
     pub operational_commitment: Digest,
     /// Commitment to the next establishment key.
     pub next_commitment: Digest,
+}
+
+impl ChainState {
+    pub fn log_ref(&self) -> LogRef {
+        LogRef {
+            len: self.len,
+            head: self.head,
+        }
+    }
 }
 
 /// Walk a chain from the inception record. Checks the identifier, the
@@ -392,7 +427,15 @@ impl<S: SignatureScheme> Identity<S> {
         self.rotations.len()
     }
 
-    /// The identity material to attach to bundles.
+    /// The current [`LogRef`].
+    pub fn log_ref(&self) -> LogRef {
+        LogRef {
+            len: self.rotations.len() as u32,
+            head: self.head,
+        }
+    }
+
+    /// The identity material to attach to full bundles.
     pub fn material(&self) -> SelfAuthBlock {
         SelfAuthBlock {
             inception: self.inception.clone(),

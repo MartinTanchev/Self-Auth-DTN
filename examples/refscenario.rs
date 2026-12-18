@@ -49,11 +49,13 @@
 //!
 //! Traffic is sampled into blocks: one block per flow every
 //! max(interval, --sample-min), carrying everything the flow generates in
-//! that span (signature included). Latency is per block, from the start of
-//! its span.
+//! that span. Every ADU travels as one compact ML-DSA-87 bundle, whose
+//! overhead (key-log reference and BIB) comes from `wire::bundle_overhead`.
+//! Latency is per block, from the start of its span.
 //!
 //! Not modelled: relay storage limits, the relay-to-ground leg, receive-side
-//! contention, the first-contact identity overhead (8.6 kB once per pair).
+//! contention, the identity material a full bundle adds on first contact
+//! (once per source and hop pair).
 //!
 //! Run with:  cargo run --release --example refscenario
 //!            cargo run --release --example refscenario -- lunar --case federation
@@ -64,6 +66,7 @@
 //!            --sample-min M (60)  --late orange|blue (orange)  --dir PATH
 
 use self_auth_dtn::prelude::*;
+use self_auth_dtn::wire::{bundle_overhead, PQ_SIZES};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -74,8 +77,10 @@ type Kem = MockKem;
 const HOUR: f64 = 3600.0;
 const DAY: f64 = 24.0 * HOUR;
 
-// Per-bundle signature, ML-DSA-65 figure from `overhead`.
-const STEADY_OVERHEAD_B: f64 = 3309.0;
+/// Per-bundle overhead of a compact ML-DSA-87 bundle carrying `adu` bytes.
+fn steady_overhead(adu: f64) -> f64 {
+    bundle_overhead(&PQ_SIZES, 0, false, 0, adu as usize, false) as f64
+}
 
 const VERSION: &str = "v1.0.1";
 
@@ -1144,7 +1149,7 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             continue;
         }
         let step = f.interval.max(o.sample);
-        let per_block = step / f.interval * (f.adu + STEADY_OVERHEAD_B);
+        let per_block = step / f.interval * (f.adu + steady_overhead(f.adu));
         let mut t = f.start;
         let mut count = 0;
         while t < f.end && t < sc.horizon {
@@ -1181,15 +1186,15 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             f.adu as u64,
             f.interval,
             count,
-            rate_str((f.adu + STEADY_OVERHEAD_B) * 8.0 / f.interval),
+            rate_str((f.adu + steady_overhead(f.adu)) * 8.0 / f.interval),
             f.ttl / DAY,
-            STEADY_OVERHEAD_B / f.adu * 100.0,
+            steady_overhead(f.adu) / f.adu * 100.0,
             links.join(", "),
             if f.ttl_filled { "  (ttl filled)" } else { "" }
         );
     }
     println!(
-        "  one block per flow every max(interval, {} min); rate includes the ML-DSA-65 signature",
+        "  one block per flow every max(interval, {} min); rate includes the compact ML-DSA-87 bundle overhead",
         o.sample / 60.0
     );
     if !excluded.is_empty() {

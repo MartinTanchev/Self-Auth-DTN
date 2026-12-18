@@ -1,178 +1,118 @@
-//! Byte-overhead table from the standardized FIPS-204/203 sizes against an
-//! Ed25519 / X25519 baseline. Structural sizes, exact for any backend.
+//! Byte overhead per bundle, computed by encoding bundles of each shape
+//! (`wire::bundle_overhead`), so the numbers are exactly what the code sends.
+//! `tests/overhead.rs` pins that function to real ML-DSA-87 bundles.
 //!
 //! Run with:  cargo run --example overhead
 
 use self_auth_dtn::crypto::sizes::*;
+use self_auth_dtn::wire::{bundle_overhead, SuiteSizes, PQ65_SIZES, PQ_SIZES};
 
-struct Row {
-    label: &'static str,
-    pq: usize,
-    classical: usize,
-}
+/// A classical baseline with the same framing: Ed25519 everywhere, X25519.
+const CLASSICAL: SuiteSizes = SuiteSizes {
+    suite: 0,
+    op_pk: ED25519_PK,
+    op_sig: ED25519_SIG,
+    est_pk: ED25519_PK,
+    est_sig: ED25519_SIG,
+    kem_ct: X25519_CT,
+};
 
-fn table(title: &str, rows: &[Row], subtotal: bool) {
-    println!("\n  [{}]", title);
-    let mut pq_sum = 0;
-    let mut cl_sum = 0;
-    for r in rows {
-        let ratio = if r.classical == 0 {
-            0.0
-        } else {
-            r.pq as f64 / r.classical as f64
-        };
-        println!(
-            "  {:<38} {:>7} {:>10} {:>8.1}x",
-            r.label, r.pq, r.classical, ratio
-        );
-        pq_sum += r.pq;
-        cl_sum += r.classical;
-    }
-    if subtotal {
-        println!("  {}", "-".repeat(66));
-        println!(
-            "  {:<38} {:>7} {:>10} {:>8.1}x",
-            "subtotal",
-            pq_sum,
-            cl_sum,
-            pq_sum as f64 / cl_sum as f64
-        );
-    }
+const META: usize = 16; // small opaque admin metadata
+
+fn row(label: &str, pq: usize, cl: usize) {
+    println!(
+        "  {:<44} {:>8} {:>10} {:>8.1}x",
+        label,
+        pq,
+        cl,
+        pq as f64 / cl as f64
+    );
 }
 
 fn main() {
-    let meta = 16usize; // small opaque admin metadata
-    let hash = 32usize;
+    let o = |s: &SuiteSizes, rot: usize, full: bool, payload: usize, conf: bool| {
+        bundle_overhead(s, rot, full, META, payload, conf)
+    };
 
-    println!("self-auth over BPSec: byte overhead (bytes)\n");
+    println!("self-auth-dtn: bytes a bundle adds to its payload (wire v3)");
+    println!("PQ = ML-DSA-87 + LM-OTS + ML-KEM-1024 (category 5)\n");
     println!(
-        "  {:<38} {:>7} {:>10} {:>9}",
-        "component", "PQ", "classical", "ratio"
+        "  {:<44} {:>8} {:>10} {:>9}",
+        "shape (1 KiB payload)", "PQ", "classical", "ratio"
     );
-
-    // Steady state: keys already known. The only recurring charge is the
-    // per-bundle BIB signature.
-    table(
-        "steady state, keys already known",
-        &[Row {
-            label: "BIB signature (per bundle)",
-            pq: ML_DSA_65_SIG,
-            classical: ED25519_SIG,
-        }],
-        false,
+    row(
+        "compact (log held): log ref + BIB",
+        o(&PQ_SIZES, 0, false, 1024, false),
+        o(&CLASSICAL, 0, false, 1024, false),
     );
+    for k in [0usize, 1, 4, 10] {
+        row(
+            &format!("full, {k} rotation(s) carried"),
+            o(&PQ_SIZES, k, true, 1024, false),
+            o(&CLASSICAL, k, true, 1024, false),
+        );
+    }
+    // From the first rotation on, the current operational key travels in
+    // full beside the inception key; after that each event adds only itself.
+    let per_rot = o(&PQ_SIZES, 2, true, 1024, false) - o(&PQ_SIZES, 1, true, 1024, false);
+    let per_rot_cl = o(&CLASSICAL, 2, true, 1024, false) - o(&CLASSICAL, 1, true, 1024, false);
+    row("  each further rotation event", per_rot, per_rot_cl);
+    let conf = o(&PQ_SIZES, 0, false, 1024, true) - o(&PQ_SIZES, 0, false, 1024, false);
+    let conf_cl = o(&CLASSICAL, 0, false, 1024, true) - o(&CLASSICAL, 0, false, 1024, false);
+    row("  confidentiality adds (KEM ct + tag)", conf, conf_cl);
 
-    // First contact: the bundle carries the identity material so a receiver can
-    // verify binding with nothing in hand.
-    let fc = [
-        Row {
-            label: "inception: first public key",
-            pq: ML_DSA_65_PK,
-            classical: ED25519_PK,
-        },
-        Row {
-            label: "inception: successor commitment",
-            pq: hash,
-            classical: hash,
-        },
-        Row {
-            label: "inception: metadata",
-            pq: meta,
-            classical: meta,
-        },
-        Row {
-            label: "inception: self-signature",
-            pq: ML_DSA_65_SIG,
-            classical: ED25519_SIG,
-        },
-        Row {
-            label: "BIB signature",
-            pq: ML_DSA_65_SIG,
-            classical: ED25519_SIG,
-        },
-    ];
-    table("first contact, authenticated, zero rotations", &fc, true);
-    let fc_pq: usize = fc.iter().map(|r| r.pq).sum();
-    let fc_cl: usize = fc.iter().map(|r| r.classical).sum();
-
-    // Each rotation event in the log adds the revealed establishment key, the
-    // operational key it designates, the chaining hashes, and one signature by
-    // the revealed key, proving possession of the pre-committed successor.
-    let rot = [
-        Row {
-            label: "revealed establishment key",
-            pq: ML_DSA_65_PK,
-            classical: ED25519_PK,
-        },
-        Row {
-            label: "operational public key",
-            pq: ML_DSA_65_PK,
-            classical: ED25519_PK,
-        },
-        Row {
-            label: "next commitment",
-            pq: hash,
-            classical: hash,
-        },
-        Row {
-            label: "prior event hash",
-            pq: hash,
-            classical: hash,
-        },
-        Row {
-            label: "rotation signature (by revealed key)",
-            pq: ML_DSA_65_SIG,
-            classical: ED25519_SIG,
-        },
-    ];
-    table("per rotation event in the carried log", &rot, true);
-    let rot_pq: usize = rot.iter().map(|r| r.pq).sum();
-
-    // Confidentiality.
-    table(
-        "confidentiality, per bundle",
-        &[
-            Row {
-                label: "KEM ciphertext",
-                pq: ML_KEM_1024_CT,
-                classical: X25519_CT,
-            },
-            Row {
-                label: "AEAD nonce + tag (ChaCha20-Poly1305)",
-                pq: 12 + 16,
-                classical: 12 + 16,
-            },
-        ],
-        true,
-    );
-
-    println!("\nnotes");
+    println!("\n  overhead relative to payload, post-quantum suite");
     println!(
-        "  - Steady-state recurring charge is the BIB signature: {} bytes, about {:.0}x classical.",
-        ML_DSA_65_SIG,
-        ML_DSA_65_SIG as f64 / ED25519_SIG as f64
+        "  {:<24} {:>14} {:>14} {:>18}",
+        "payload", "compact", "full, 0 rot", "full, 4 rot"
+    );
+    for (label, n) in [
+        ("512 B telecommand", 512usize),
+        ("1 KiB", 1024),
+        ("64 KiB science", 64 * 1024),
+    ] {
+        let pct = |b: usize| {
+            if b >= n {
+                format!("{:.1}x", b as f64 / n as f64)
+            } else {
+                format!("{:.1}%", 100.0 * b as f64 / n as f64)
+            }
+        };
+        println!(
+            "  {:<24} {:>14} {:>14} {:>18}",
+            label,
+            pct(o(&PQ_SIZES, 0, false, n, false)),
+            pct(o(&PQ_SIZES, 0, true, n, false)),
+            pct(o(&PQ_SIZES, 4, true, n, false)),
+        );
+    }
+
+    println!("\n  ML-DSA-65 operational keys instead (category 3 signatures):");
+    for (label, k, full) in [
+        ("compact", 0usize, false),
+        ("full, 0 rotations", 0, true),
+        ("full, 4 rotations", 4, true),
+    ] {
+        println!(
+            "  {:<44} {:>8}  (ML-DSA-87: {})",
+            label,
+            o(&PQ65_SIZES, k, full, 1024, false),
+            o(&PQ_SIZES, k, full, 1024, false)
+        );
+    }
+
+    // For comparison: what 0.9 sent on every bundle (ML-DSA-65 everywhere,
+    // full material always), from its own published sizes.
+    let v09 = |k: usize| 8_618 + 7_277 * k;
+    println!("\n  0.9 for comparison (full material on every bundle, ML-DSA-65):");
+    println!(
+        "  {} B at 0 rotations, {} B at 4, +{} B per rotation",
+        v09(0),
+        v09(4),
+        v09(1) - v09(0)
     );
     println!(
-        "  - First-contact authenticated overhead: {} bytes (~{:.1} KB), about {:.0}x classical.",
-        fc_pq,
-        fc_pq as f64 / 1024.0,
-        fc_pq as f64 / fc_cl as f64
+        "\n  primitives: ML-DSA-87 pk {} / sig {}; LM-OTS pk {} / sig {}; ML-KEM-1024 ct {}",
+        ML_DSA_87_PK, ML_DSA_87_SIG, LMOTS_PK, LMOTS_SIG, ML_KEM_1024_CT
     );
-    println!(
-        "  - Each rotation carried in the log adds {} bytes (~{:.1} KB).",
-        rot_pq,
-        rot_pq as f64 / 1024.0
-    );
-    println!("    Truncating it (not implemented) would need a bulletin that vouches for");
-    println!("    the log head, not just the key: receivers detect forks by comparing logs.");
-    println!(
-        "  - Sizes: FIPS-204 ML-DSA-65 (pk {}, sig {}),",
-        ML_DSA_65_PK, ML_DSA_65_SIG
-    );
-    println!(
-        "           FIPS-203 ML-KEM-1024 (pk {}, ct {}).",
-        ML_KEM_1024_PK, ML_KEM_1024_CT
-    );
-    println!("  - The dominant recurring term is the signature, not the identity material:");
-    println!("    identity material is a one-time charge per peer, the signature is per bundle.");
 }

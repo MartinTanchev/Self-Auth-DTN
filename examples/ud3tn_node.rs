@@ -20,7 +20,7 @@
 //! can mint any node's bulletins. It exists so two terminals can exercise
 //! the protocol through a real bundle agent without a provisioning step.
 //!
-//! Built with `--features ud3tn` (mock crypto) or `--features "ud3tn pq"`
+//! Built with `--features "ud3tn mock"` (mock crypto) or `--features "ud3tn pq"`
 //! (ML-DSA-87, LM-OTS, ML-KEM-1024). Both ends must use the same build.
 
 use self_auth_dtn::hash::h;
@@ -106,6 +106,8 @@ struct Args {
     count: Option<u64>,
     confidential: bool,
     bulletins: String,
+    /// "always" (every bundle full) or "first" (first full, then compact).
+    material: String,
     effective_at: Option<u64>,
 }
 
@@ -113,7 +115,8 @@ fn usage() -> ! {
     eprintln!(
         "usage: ud3tn_node listen|send|revoke --socket PATH|--tcp HOST:PORT --name NODE \
          [--agent ID] [--secret S] [--to EID --to-name NODE] [--msg TEXT] [--count N] \
-         [--confidential] [--bulletins first|last|none] [--effective-at T]"
+         [--confidential] [--bulletins first|last|none] [--material always|first] \
+         [--effective-at T]"
     );
     exit(2)
 }
@@ -134,6 +137,7 @@ fn parse() -> Args {
         count: None,
         confidential: false,
         bulletins: "first".into(),
+        material: "always".into(),
         effective_at: None,
     };
     while let Some(flag) = it.next() {
@@ -151,6 +155,7 @@ fn parse() -> Args {
             "--bulletins" => a.bulletins = val(),
             "--effective-at" => a.effective_at = Some(val().parse().unwrap_or_else(|_| usage())),
             "--confidential" => a.confidential = true,
+            "--material" => a.material = it.next().unwrap_or_else(|| usage()),
             _ => usage(),
         }
     }
@@ -264,7 +269,12 @@ fn cmd_send(a: &Args) {
         None
     };
 
-    let sender = Sender::new(&id, SourceName::SelfCertifying);
+    let policy = match a.material.as_str() {
+        "always" => MaterialPolicy::Always,
+        "first" => MaterialPolicy::Periodic { burst: 1, every: 0 },
+        _ => usage(),
+    };
+    let mut sender = Sender::with_policy(&id, SourceName::SelfCertifying, policy);
     let n = a.count.unwrap_or(1);
     for i in 0..n {
         let text = if n == 1 {
@@ -361,7 +371,7 @@ fn cmd_listen(a: &Args) {
                         Ok(Applied::Revoked(id)) => println!(
                             "[{src}] bulletin: {} revoked; {} held bundle(s) still promotable",
                             short(&id),
-                            rx.take_promotable(&id).len()
+                            rx.promotable_history(&id).len()
                         ),
                         Ok(other) => println!("[{src}] bulletin: {other:?}"),
                         Err(TrustError::StaleSequence { seen, got }) if seen == got => {
@@ -387,6 +397,9 @@ fn cmd_listen(a: &Args) {
                     }
                 };
                 match rx.accept_at::<Sig>(&bundle, at) {
+                    Err(VerifyError::MaterialRequired) => {
+                        println!("[{src}] compact bundle: key log not held yet, pending");
+                    }
                     Err(e) => {
                         t.refused += 1;
                         println!("[{src}] bundle refused: {e:?}");
@@ -417,6 +430,12 @@ fn cmd_listen(a: &Args) {
                             short(&v.node_id),
                             v.held
                         );
+                        for r in rx.retry_pending::<Sig>() {
+                            println!(
+                                "[{src}] pending compact bundle from {} now binds",
+                                short(&r.node_id)
+                            );
+                        }
                     }
                 }
             }

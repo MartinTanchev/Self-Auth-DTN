@@ -11,16 +11,17 @@ use self_auth_dtn::prelude::*;
 /// Encode a bundle's self-auth block, decode it, and rebuild the bundle around
 /// the decoded block.
 fn roundtrip(bundle: &Bundle) -> Bundle {
-    let encoded = encode_self_auth(&bundle.self_auth, SUITE_MOCK);
+    let encoded = encode_self_auth(bundle.material.as_ref().unwrap(), SUITE_MOCK);
     let (suite, decoded) = decode_self_auth(&encoded).expect("decode");
     assert_eq!(suite, SUITE_MOCK);
     Bundle {
-        source_id: bundle.source_id,
-        name: bundle.name.clone(),
-        self_auth: decoded,
-        payload: bundle.payload.clone(),
-        bib: bundle.bib.clone(),
+        material: Some(decoded),
+        ..bundle.clone()
     }
+}
+
+fn material(b: &Bundle) -> &SelfAuthBlock {
+    b.material.as_ref().expect("full bundle")
 }
 
 #[test]
@@ -39,11 +40,11 @@ fn roundtrip_preserves_binding_after_rotations() {
     let bundle = q.send(b"payload");
 
     let rebuilt = roundtrip(&bundle);
-    // The wire form omits the current key; the decoder must reconstruct the
-    // rotated one correctly for the BIB to verify.
+    // Events carry only a commitment to the operational key; the key itself
+    // travels in full and must survive the round trip.
     assert_eq!(
-        rebuilt.self_auth.current_public_key,
-        bundle.self_auth.current_public_key
+        material(&rebuilt).current_public_key,
+        material(&bundle).current_public_key
     );
     assert_eq!(verify_binding::<Sig>(&rebuilt).unwrap().0, q.id());
 }
@@ -51,7 +52,7 @@ fn roundtrip_preserves_binding_after_rotations() {
 #[test]
 fn truncated_input_is_rejected() {
     let q = Node::new(1, SourceName::SelfCertifying);
-    let encoded = encode_self_auth(&q.send(b"x").self_auth, SUITE_MOCK);
+    let encoded = encode_self_auth(material(&q.send(b"x")), SUITE_MOCK);
     for cut in [1usize, encoded.len() / 2, encoded.len() - 1] {
         assert!(decode_self_auth(&encoded[..cut]).is_err());
     }
@@ -60,7 +61,7 @@ fn truncated_input_is_rejected() {
 #[test]
 fn trailing_garbage_is_rejected() {
     let q = Node::new(1, SourceName::SelfCertifying);
-    let mut encoded = encode_self_auth(&q.send(b"x").self_auth, SUITE_MOCK);
+    let mut encoded = encode_self_auth(material(&q.send(b"x")), SUITE_MOCK);
     encoded.push(0xff);
     assert_eq!(decode_self_auth(&encoded), Err(WireError::Malformed));
 }
@@ -68,10 +69,11 @@ fn trailing_garbage_is_rejected() {
 #[test]
 fn unsupported_version_is_rejected() {
     let q = Node::new(1, SourceName::SelfCertifying);
-    let mut encoded = encode_self_auth(&q.send(b"x").self_auth, SUITE_MOCK);
+    let mut encoded = encode_self_auth(material(&q.send(b"x")), SUITE_MOCK);
     // The outer array head is one byte; the version uint follows it. Version 3
     // encodes as the single byte 0x03. Earlier versions (1: the revealed key
-    // signed bundles; 2: BCB nonce) and an unknown version 4 are refused.
+    // signed bundles; 2: SHA-256 and ML-DSA establishment keys) and an
+    // unknown version 4 are refused.
     assert_eq!(encoded[1], 0x03);
     for v in [0x01, 0x02, 0x04] {
         encoded[1] = v;
@@ -93,7 +95,7 @@ fn tampered_wire_bytes_do_not_yield_a_verifiable_chain() {
     let mut q = Node::new(1, SourceName::SelfCertifying);
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let bundle = q.send(b"payload");
-    let encoded = encode_self_auth(&bundle.self_auth, SUITE_MOCK);
+    let encoded = encode_self_auth(material(&bundle), SUITE_MOCK);
 
     let step = (encoded.len() / 23).max(1);
     let mut pos = 1; // include the version byte; its corruption must also fail
@@ -109,11 +111,8 @@ fn tampered_wire_bytes_do_not_yield_a_verifiable_chain() {
                 continue;
             }
             let rebuilt = Bundle {
-                source_id: bundle.source_id,
-                name: bundle.name.clone(),
-                self_auth: block,
-                payload: bundle.payload.clone(),
-                bib: bundle.bib.clone(),
+                material: Some(block),
+                ..bundle.clone()
             };
             assert!(
                 verify_binding::<Sig>(&rebuilt).is_err(),
@@ -138,12 +137,7 @@ fn bcb_roundtrips_and_still_decrypts() {
 
     let sealed = sender_node
         .sender()
-        .send_confidential::<Kem, _>(
-            &sender_trust,
-            &dest.id(),
-            b"secret",
-            &mut SeededRng::from_seed(&[7u8; 32]),
-        )
+        .send_confidential::<Kem, _>(&sender_trust, &dest.id(), b"secret", &mut rng(7))
         .unwrap();
 
     // Round-trip the BCB through its wire form and rebuild the bundle.
@@ -151,11 +145,8 @@ fn bcb_roundtrips_and_still_decrypts() {
         Payload::Confidential(bcb) => {
             let dec = decode_bcb(&encode_bcb(bcb)).expect("bcb decode");
             Bundle {
-                source_id: sealed.source_id,
-                name: sealed.name.clone(),
-                self_auth: sealed.self_auth.clone(),
                 payload: Payload::Confidential(dec),
-                bib: sealed.bib.clone(),
+                ..sealed.clone()
             }
         }
         Payload::Plain(_) => unreachable!(),
@@ -194,6 +185,8 @@ fn decoder_never_panics_on_arbitrary_bytes() {
         // Both entry points, both must return a Result without unwinding.
         let _ = decode_self_auth(&buf);
         let _ = decode_bcb(&buf);
+        let _ = decode_bundle(&buf);
+        let _ = decode_bulletin(&buf);
     }
 }
 
@@ -204,7 +197,7 @@ fn decoder_never_panics_on_mutated_valid_frames() {
     let mut q = Node::new(1, SourceName::SelfCertifying);
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     q.identity.rotate(&[143u8; 32], &[43u8; 32]);
-    let valid = encode_self_auth(&q.send(b"payload").self_auth, SUITE_MOCK);
+    let valid = encode_self_auth(material(&q.send(b"payload")), SUITE_MOCK);
 
     let mut rng = Prng(0x1234_5678);
     for _ in 0..20_000 {
@@ -225,11 +218,8 @@ fn decoder_never_panics_on_mutated_valid_frames() {
         // then verify against the original identity (mutation broke something).
         if let Ok((_, block)) = decode_self_auth(&buf) {
             let rebuilt = Bundle {
-                source_id: q.id(),
-                name: SourceName::SelfCertifying,
-                self_auth: block,
-                payload: Payload::Plain(b"payload".to_vec()),
-                bib: q.send(b"payload").bib.clone(),
+                material: Some(block),
+                ..q.send(b"payload")
             };
             // Not asserting rejection here (a mutation could, astronomically
             // rarely, produce a self-consistent different identity); the point
@@ -252,7 +242,7 @@ fn random_valid_blocks_roundtrip_exactly() {
             let (op, next) = rot_seeds(seed, i);
             node.identity.rotate(&op, &next);
         }
-        let block = node.send(b"x").self_auth;
+        let block = node.send(b"x").material.unwrap();
         let (suite, decoded) = decode_self_auth(&encode_self_auth(&block, SUITE_MOCK)).unwrap();
         assert_eq!(suite, SUITE_MOCK);
         assert_eq!(decoded.inception, block.inception);
@@ -280,7 +270,7 @@ mod carriage {
         trust
             .apply::<MockSig>(&auth.announce_member(&b_id, None, &b_kem))
             .unwrap();
-        let s = Sender::new(&a, SourceName::Ipn(42));
+        let mut s = Sender::new(&a, SourceName::Ipn(42));
         let bundle = if confidential {
             s.send_confidential::<MockKem, _>(
                 &trust,
@@ -305,8 +295,7 @@ mod carriage {
             assert_eq!(suite, SUITE_MOCK);
             assert_eq!(dec.source_id, bundle.source_id);
             assert_eq!(dec.name, bundle.name);
-            assert_eq!(dec.self_auth, bundle.self_auth);
-            assert_eq!(dec.bib.signature, bundle.bib.signature);
+            assert_eq!(dec, bundle);
             assert_eq!(
                 dec.protected_bytes(SUITE_MOCK),
                 bundle.protected_bytes(SUITE_MOCK)
@@ -379,11 +368,40 @@ mod carriage {
         // suite inside the self-auth block.
         let (bundle, _) = signed_bundle(false);
         let enc = encode_bundle(&bundle, SUITE_MOCK);
-        // [10-array, 1, 3, suite...]: the suite is the fourth byte.
+        // [12-array, 1, 3, suite...]: the suite is the fourth byte.
         assert_eq!(enc[3], SUITE_MOCK as u8);
         let mut forged = enc.clone();
         forged[3] = SUITE_ML_DSA_87_LMOTS_SHA384 as u8;
         assert_eq!(decode_bundle(&forged).unwrap_err(), WireError::Malformed);
+    }
+
+    #[test]
+    fn the_bib_binds_the_suite() {
+        // A compact bundle has no inner suite to compare against; the BIB
+        // covers the suite instead, so a receiver running another suite
+        // computes different protected bytes and refuses the signature.
+        let (bundle, _) = signed_bundle(false);
+        assert_ne!(
+            bundle.protected_bytes(SUITE_MOCK),
+            bundle.protected_bytes(SUITE_ML_DSA_87_LMOTS_SHA384)
+        );
+    }
+
+    #[test]
+    fn compact_bundle_roundtrips() {
+        let a = Identity::<MockSig>::incept(&[2u8; 32], &[3u8; 32], b"a");
+        let bundle = Sender::with_policy(&a, SourceName::SelfCertifying, MaterialPolicy::Manual)
+            .send_plain(b"hello");
+        assert!(bundle.is_compact());
+        let enc = encode_bundle(&bundle, SUITE_MOCK);
+        let (_, dec) = decode_bundle(&enc).unwrap();
+        assert_eq!(dec, bundle);
+        assert_eq!(encode_bundle(&dec, SUITE_MOCK), enc, "canonical");
+        // With nothing in hand, a compact bundle cannot be verified.
+        assert_eq!(
+            verify_binding::<MockSig>(&dec).unwrap_err(),
+            VerifyError::MaterialRequired
+        );
     }
 
     #[test]
@@ -410,6 +428,7 @@ fn accepted_frames_have_exactly_one_encoding() {
     let mut auth = Authority::<Sig>::new("lab", &[1u8; 32]);
     let frames = [
         encode_bundle(&q.send(b"payload"), SUITE_MOCK),
+        encode_bundle(&q.send_compact(b"payload"), SUITE_MOCK),
         encode_bundle(
             &Node::new(2, SourceName::SelfCertifying).send(b"x"),
             SUITE_MOCK,

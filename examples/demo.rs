@@ -4,6 +4,7 @@
 
 use self_auth_dtn::prelude::*;
 use self_auth_dtn::verify::{SendError, Sender};
+use self_auth_dtn::wire::{bundle_overhead, PQ_SIZES};
 
 type Sig = MockSig;
 type Kem = MockKem;
@@ -136,6 +137,30 @@ fn main() {
     println!("Nothing was discarded while we waited. The identifier in the");
     println!("bulletin is the same cryptographic object we were checking all");
     println!("along, so the held bundles become usable at once.");
+
+    rule("7b. Steady state: compact bundles");
+    let mut sender_b = Sender::with_policy(
+        &rover_b,
+        SourceName::SelfCertifying,
+        MaterialPolicy::Periodic { burst: 1, every: 0 },
+    );
+    let first = sender_b.send_plain(b"survey-5");
+    let compact = sender_b.send_plain(b"survey-6");
+    rover_a.accept::<Sig>(&first).unwrap();
+    println!(
+        "first bundle full: {}, second compact: {}",
+        !first.is_compact(),
+        compact.is_compact()
+    );
+    println!(
+        "compact bundle verified against the stored key log: {}",
+        rover_a.accept::<Sig>(&compact).is_ok()
+    );
+    println!(
+        "post-quantum overhead on a 1 KiB payload: full {} B, compact {} B",
+        bundle_overhead(&PQ_SIZES, rover_b.rotation_count(), true, 7, 1024, false),
+        bundle_overhead(&PQ_SIZES, rover_b.rotation_count(), false, 7, 1024, false)
+    );
 
     rule("8. Trust does not chain");
     let agency_c = Authority::<Sig>::new("agency-c", &[30u8; 32]);

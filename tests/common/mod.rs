@@ -39,6 +39,11 @@ impl Node {
     pub fn send(&self, payload: &[u8]) -> Bundle {
         self.sender().send_plain(payload)
     }
+
+    /// A compact bundle (no identity material).
+    pub fn send_compact(&self, payload: &[u8]) -> Bundle {
+        self.sender().send_plain_with(payload, false)
+    }
 }
 
 /// A deterministic RNG for tests. Production code draws fresh randomness.

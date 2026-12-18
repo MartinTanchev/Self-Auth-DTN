@@ -118,7 +118,7 @@ fn window_promotion_and_confidentiality_through_aap2() {
     let mut a_trust = TrustStore::new("lab", authority.root_public_key());
     a_trust.apply::<MockSig>(&b_member).unwrap();
 
-    let sender = Sender::new(&a, SourceName::SelfCertifying);
+    let mut sender = Sender::new(&a, SourceName::SelfCertifying);
     let plain = sender.send_plain(b"before the bulletin");
     let secret = sender
         .send_confidential::<MockKem, _>(

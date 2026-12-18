@@ -37,10 +37,21 @@ const MIN: u64 = 1;
 const HOUR: u64 = 60 * MIN;
 const DAY: u64 = 24 * HOUR;
 
-// Wire cost, ML-DSA-65 figures from `overhead`.
+// Wire cost per bundle, computed by encoding (`wire::bundle_overhead`), for
+// the ML-DSA-87 suite: a full bundle (identity material) on first contact
+// between a pair, compact bundles after. The sender's material policy
+// (`MaterialPolicy`) makes that real.
 const PAYLOAD_B: u64 = 1024;
-const STEADY_OVERHEAD_B: u64 = 3309;
-const FIRST_CONTACT_OVERHEAD_B: u64 = 8618;
+
+fn steady_overhead() -> u64 {
+    self_auth_dtn::wire::bundle_overhead(&self_auth_dtn::wire::PQ_SIZES, 0, false, 0, 1024, false)
+        as u64
+}
+
+fn first_contact_overhead() -> u64 {
+    self_auth_dtn::wire::bundle_overhead(&self_auth_dtn::wire::PQ_SIZES, 0, true, 0, 1024, false)
+        as u64
+}
 
 fn seed_bytes(i: usize, tag: u8) -> [u8; 32] {
     let mut s = [tag; 32];
@@ -657,9 +668,9 @@ fn run(plan: &Plan) {
 
     let tx_cost = |seen: &mut HashSet<(usize, usize)>, rx: usize, tx: usize| -> u64 {
         if seen.insert((rx, tx)) {
-            PAYLOAD_B + FIRST_CONTACT_OVERHEAD_B
+            PAYLOAD_B + first_contact_overhead()
         } else {
-            PAYLOAD_B + STEADY_OVERHEAD_B
+            PAYLOAD_B + steady_overhead()
         }
     };
 
@@ -691,7 +702,7 @@ fn run(plan: &Plan) {
             Some(&&(t, _)) => Outcome {
                 delivered_at: Some(t),
                 transmissions: 1,
-                bytes: PAYLOAD_B + STEADY_OVERHEAD_B,
+                bytes: PAYLOAD_B + steady_overhead(),
             },
             None => Outcome {
                 delivered_at: None,

@@ -24,7 +24,7 @@ use self_auth_dtn::prelude::*;
 type Ots = <Sig as SignatureScheme>::Establishment;
 type SigSecret = <Sig as SignatureScheme>::SecretKey;
 
-/// A bundle from an arbitrary key log, signed by `signer`.
+/// A full bundle from an arbitrary key log, signed by `signer`.
 fn bundle_with_log(
     holder: &Identity<Sig>,
     rotations: Vec<KeyEvent>,
@@ -32,15 +32,23 @@ fn bundle_with_log(
     signer: &SigSecret,
     payload: &[u8],
 ) -> Bundle {
+    let log_ref = LogRef {
+        len: rotations.len() as u32,
+        head: rotations
+            .last()
+            .map(|e| e.hash())
+            .unwrap_or(holder.node_id()),
+    };
     let mut b = Bundle {
         source_id: holder.node_id(),
         name: SourceName::SelfCertifying,
-        self_auth: SelfAuthBlock {
+        log_ref,
+        material: Some(SelfAuthBlock {
             inception: holder.inception().clone(),
             inception_sig: holder.inception_sig().to_vec(),
             rotations,
             current_public_key: current_pk,
-        },
+        }),
         payload: Payload::Plain(payload.to_vec()),
         bib: Bib {
             signature: Vec::new(),
@@ -140,13 +148,20 @@ fn stolen_operational_key_is_cut_off_by_the_next_rotation() {
     // The thief signs with stolen o1 and the current log: valid until the
     // next rotation reaches this receiver. That window is the design's bound.
     let thief = q.send(b"thief-with-o1");
+    let thief_compact = q.send_compact(b"thief-compact");
     assert!(rx.accept::<Sig>(&thief).is_ok());
+    assert!(rx.accept::<Sig>(&thief_compact).is_ok());
 
     q.identity.rotate(&[143u8; 32], &[43u8; 32]);
     assert!(rx.accept::<Sig>(&q.send(b"honest")).is_ok());
     assert_eq!(rx.watermark(&q.id()), Some(2));
     assert_eq!(
         rx.accept::<Sig>(&thief).unwrap_err(),
+        VerifyError::StaleKeyLog
+    );
+    // The compact form names the old log too, and is refused the same way.
+    assert_eq!(
+        rx.accept::<Sig>(&thief_compact).unwrap_err(),
         VerifyError::StaleKeyLog
     );
 }

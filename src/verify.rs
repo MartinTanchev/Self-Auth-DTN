@@ -5,26 +5,40 @@
 //! be bound but not yet authorized, and is then *held* until a bulletin
 //! authorizes its source retroactively.
 //!
+//! # Full and compact bundles
+//!
+//! Every bundle names the key log that signed it ([`LogRef`]: length and head
+//! hash, covered by the BIB). A *full* bundle also carries the identity
+//! material (inception record, rotation events, current operational key) so
+//! a receiver with nothing in hand can verify it. A *compact* bundle omits
+//! the material: a receiver that already holds that log verifies the BIB
+//! against the operational key it stored, at the cost of one signature. The
+//! [`MaterialPolicy`] decides which bundles carry material; a compact bundle
+//! that reaches a receiver without the log waits in a bounded pending queue
+//! until full material arrives ([`Receiver::retry_pending`]).
+//!
 //! # Receiver state and its bounds
 //!
-//! - Key-log watermarks, two tiers: *full* entries (the whole log: produce
-//!   checkable duplicity evidence) and *light* entries (length and head hash:
-//!   still refuse stale logs and detect forks). Members are never evicted; others
+//! - Key-log watermarks, two tiers: *full* entries (the whole log and the
+//!   current operational key: verify compact bundles, produce checkable
+//!   duplicity evidence) and *light* entries (length and head hash: still
+//!   refuse stale logs and detect forks). Members are never evicted; others
 //!   are demoted, then evicted, least recently used first.
 //! - Held bundles, only from sources not yet authorized, bounded by count and
 //!   bytes per source and by bytes overall. Confidential payloads are held
 //!   *sealed* and decrypted at promotion, so erasing an epoch's key also
 //!   erases what was held under it.
+//! - The pending queue of compact bundles, bounded by bytes.
 
 use crate::aead::{self, NONCE_LEN};
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::crypto::{ctx, SignatureScheme};
-use crate::hash::{h, Digest};
+use crate::hash::{h, h_parts, Digest};
 use crate::identity::{InceptionRecord, NodeId};
 use crate::kem::KemScheme;
 use crate::keylog::{validate_material, ChainState, Identity, KeyEvent};
-pub use crate::keylog::{DuplicityEvidence, SelfAuthBlock, VerifyError};
+pub use crate::keylog::{DuplicityEvidence, LogRef, SelfAuthBlock, VerifyError};
 use crate::naming::SourceName;
 use crate::rng::CryptoRngCore;
 use crate::trust::{Applied, MemberRecord, TrustError, TrustStore};
@@ -96,21 +110,25 @@ pub struct Bundle {
     pub source_id: NodeId,
     /// How the source was named on the wire. See [`crate::naming`].
     pub name: SourceName,
-    /// The self-auth block: the identity material.
-    pub self_auth: SelfAuthBlock,
+    /// The key log that signed this bundle.
+    pub log_ref: LogRef,
+    /// The identity material (full bundle), or `None` (compact bundle).
+    pub material: Option<SelfAuthBlock>,
     pub payload: Payload,
     pub bib: Bib,
 }
 
 impl Bundle {
     /// The digest the BIB signs: the algorithm suite, the source identifier,
-    /// the claimed name, and a digest of the payload as it appears on the
-    /// wire. The suite is bound so a bundle made under one
+    /// the key log, the claimed name, and a digest of the payload as it
+    /// appears on the wire. The suite is bound so a bundle made under one
     /// suite never verifies under another.
     pub fn protected_bytes(&self, suite: u64) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&suite.to_be_bytes());
         buf.extend_from_slice(&self.source_id);
+        buf.extend_from_slice(&self.log_ref.len.to_be_bytes());
+        buf.extend_from_slice(&self.log_ref.head);
         match &self.name {
             SourceName::SelfCertifying => buf.push(0),
             SourceName::Ipn(n) => {
@@ -132,6 +150,29 @@ impl Bundle {
         }
         h(&buf).to_vec()
     }
+
+    /// Whether this bundle omits the identity material.
+    pub fn is_compact(&self) -> bool {
+        self.material.is_none()
+    }
+
+    /// Rough in-memory size, for queue budgets.
+    fn approx_size(&self) -> usize {
+        let m = self
+            .material
+            .as_ref()
+            .map(|m| {
+                m.inception.first_public_key.len()
+                    + m.inception_sig.len()
+                    + m.current_public_key.len()
+                    + m.rotations
+                        .iter()
+                        .map(|e| e.revealed_public_key.len() + e.signature.len() + 160)
+                        .sum::<usize>()
+            })
+            .unwrap_or(0);
+        200 + m + self.payload.size() + self.bib.signature.len()
+    }
 }
 
 fn check_ipn(name: &SourceName, inception: &InceptionRecord) -> Result<(), VerifyError> {
@@ -148,17 +189,23 @@ fn check_ipn(name: &SourceName, inception: &InceptionRecord) -> Result<(), Verif
     Ok(())
 }
 
-/// Verify a bundle's binding. The whole offline check, needing nothing
-/// external.
+/// Verify a full bundle's binding with nothing in hand. A compact bundle
+/// cannot be verified this way ([`VerifyError::MaterialRequired`]); give it
+/// to a [`Receiver`] that holds its key log.
 pub fn verify_binding<S: SignatureScheme>(
     bundle: &Bundle,
 ) -> Result<(NodeId, ChainState), VerifyError> {
-    // Walks the chain and checks the presented operational key against the
-    // newest commitment.
-    let state = validate_material::<S>(&bundle.self_auth, &bundle.source_id)?;
-    check_ipn(&bundle.name, &bundle.self_auth.inception)?;
+    let m = bundle
+        .material
+        .as_ref()
+        .ok_or(VerifyError::MaterialRequired)?;
+    let state = validate_material::<S>(m, &bundle.source_id)?;
+    if state.log_ref() != bundle.log_ref {
+        return Err(VerifyError::LogRefMismatch);
+    }
+    check_ipn(&bundle.name, &m.inception)?;
     if !S::verify(
-        &bundle.self_auth.current_public_key,
+        &m.current_public_key,
         ctx::BIB,
         &bundle.protected_bytes(S::SUITE),
         &bundle.bib.signature,
@@ -181,22 +228,99 @@ pub enum SendError {
     Encapsulation,
 }
 
+/// Which bundles carry the identity material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaterialPolicy {
+    /// Every bundle is full. Works with any receiver at any time; costs the
+    /// identity material on every bundle.
+    Always,
+    /// The first `burst` bundles after inception and after every rotation are
+    /// full; after that, one in every `every` (0 = none). DTN loses bundles,
+    /// so `burst` above 1 and a nonzero `every` keep a late receiver able to
+    /// pick the log up.
+    Periodic { burst: u32, every: u32 },
+    /// Compact unless the caller asks for material
+    /// ([`Sender::send_plain_with`]): for applications that know, from
+    /// status reports or a contact plan, which receivers hold the log.
+    Manual,
+}
+
+/// Where a sender is in its [`MaterialPolicy`] schedule. A [`Sender`]
+/// borrows its identity, so it cannot outlive a rotation; keep the schedule
+/// across senders with [`Sender::schedule`] and [`Sender::resume`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaterialSchedule {
+    policy: MaterialPolicy,
+    log_len: Option<u32>,
+    since_rotation: u32,
+}
+
+impl MaterialSchedule {
+    pub fn new(policy: MaterialPolicy) -> Self {
+        MaterialSchedule {
+            policy,
+            log_len: None,
+            since_rotation: 0,
+        }
+    }
+
+    /// Whether the next bundle, sent under a log of length `log_len`, carries
+    /// the identity material. Advances the schedule.
+    pub fn next(&mut self, log_len: u32) -> bool {
+        if self.log_len != Some(log_len) {
+            self.log_len = Some(log_len);
+            self.since_rotation = 0;
+        }
+        let k = self.since_rotation;
+        self.since_rotation = self.since_rotation.saturating_add(1);
+        match self.policy {
+            MaterialPolicy::Always => true,
+            MaterialPolicy::Manual => false,
+            MaterialPolicy::Periodic { burst, every } => {
+                k < burst || (every != 0 && (k - burst) % every == every - 1)
+            }
+        }
+    }
+}
+
 /// A node that can emit bundles.
 pub struct Sender<'a, S: SignatureScheme> {
     id: &'a Identity<S>,
     name: SourceName,
+    schedule: MaterialSchedule,
 }
 
 impl<'a, S: SignatureScheme> Sender<'a, S> {
+    /// A sender whose bundles are all full ([`MaterialPolicy::Always`]).
     pub fn new(id: &'a Identity<S>, name: SourceName) -> Self {
-        Sender { id, name }
+        Self::with_policy(id, name, MaterialPolicy::Always)
     }
 
-    fn finish(&self, payload: Payload) -> Bundle {
+    pub fn with_policy(id: &'a Identity<S>, name: SourceName, policy: MaterialPolicy) -> Self {
+        Self::resume(id, name, MaterialSchedule::new(policy))
+    }
+
+    /// A sender that continues an earlier sender's schedule (for example
+    /// after a rotation, which needed the identity mutably).
+    pub fn resume(id: &'a Identity<S>, name: SourceName, schedule: MaterialSchedule) -> Self {
+        Sender { id, name, schedule }
+    }
+
+    /// The schedule so far, to [`Sender::resume`] later.
+    pub fn schedule(&self) -> MaterialSchedule {
+        self.schedule
+    }
+
+    fn policy_wants_material(&mut self) -> bool {
+        self.schedule.next(self.id.rotation_count() as u32)
+    }
+
+    fn finish(&self, payload: Payload, material: bool) -> Bundle {
         let mut bundle = Bundle {
             source_id: self.id.node_id(),
             name: self.name.clone(),
-            self_auth: self.id.material(),
+            log_ref: self.id.log_ref(),
+            material: material.then(|| self.id.material()),
             payload,
             bib: Bib {
                 signature: Vec::new(),
@@ -207,42 +331,70 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
         bundle
     }
 
-    /// An authenticated bundle, in the clear. Needs nothing about the
-    /// destination: this always works, even at first contact.
-    pub fn send_plain(&self, payload: &[u8]) -> Bundle {
-        self.finish(Payload::Plain(payload.to_vec()))
+    /// An authenticated bundle, in the clear, full or compact by policy.
+    pub fn send_plain(&mut self, payload: &[u8]) -> Bundle {
+        let material = self.policy_wants_material();
+        self.finish(Payload::Plain(payload.to_vec()), material)
+    }
+
+    /// As [`Sender::send_plain`], overriding the policy. The bundle still
+    /// counts toward the policy's schedule.
+    pub fn send_plain_with(&mut self, payload: &[u8], material: bool) -> Bundle {
+        let _ = self.policy_wants_material();
+        self.finish(Payload::Plain(payload.to_vec()), material)
     }
 
     /// An authenticated *and confidential* bundle. Requires the destination's
     /// KEM key, which must already have arrived by bulletin, and fresh
     /// randomness for the encapsulation.
     pub fn send_confidential<K: KemScheme, R: CryptoRngCore>(
-        &self,
+        &mut self,
         trust: &TrustStore,
         destination: &NodeId,
         payload: &[u8],
         rng: &mut R,
     ) -> Result<Bundle, SendError> {
+        let material = self.policy_wants_material();
+        self.confidential::<K, R>(trust, destination, payload, rng, material)
+    }
+
+    /// As [`Sender::send_confidential`], overriding the policy.
+    pub fn send_confidential_with<K: KemScheme, R: CryptoRngCore>(
+        &mut self,
+        trust: &TrustStore,
+        destination: &NodeId,
+        payload: &[u8],
+        rng: &mut R,
+        material: bool,
+    ) -> Result<Bundle, SendError> {
+        let _ = self.policy_wants_material();
+        self.confidential::<K, R>(trust, destination, payload, rng, material)
+    }
+
+    fn confidential<K: KemScheme, R: CryptoRngCore>(
+        &self,
+        trust: &TrustStore,
+        destination: &NodeId,
+        payload: &[u8],
+        rng: &mut R,
+        material: bool,
+    ) -> Result<Bundle, SendError> {
         let (kem_epoch, dest_kem) = trust
             .kem_key_for(destination)
             .ok_or(SendError::NoDestinationKey)?;
-
-        // Fresh one-time key for this bundle only.
         let (kem_ciphertext, mut shared) =
             K::encapsulate(dest_kem, rng).ok_or(SendError::Encapsulation)?;
-
-        // Associated data binds the sealed payload to its source identifier,
-        // the epoch and the encapsulation (see `bcb_aad`).
         let aad = bcb_aad(&self.id.node_id(), kem_epoch, &kem_ciphertext);
         let sealed_payload = aead::seal(&shared, &BCB_NONCE, &aad, payload);
-        // One-time key: wipe it the moment it has served its purpose.
         crate::wipe::wipe(&mut shared);
-
-        Ok(self.finish(Payload::Confidential(Bcb {
-            kem_ciphertext,
-            kem_epoch,
-            sealed_payload,
-        })))
+        Ok(self.finish(
+            Payload::Confidential(Bcb {
+                kem_ciphertext,
+                kem_epoch,
+                sealed_payload,
+            }),
+            material,
+        ))
     }
 }
 
@@ -265,7 +417,7 @@ pub enum ReceivedPayload {
 /// The two verdicts, reported separately.
 #[derive(Clone, Debug)]
 pub struct Verdict {
-    /// Proven from the bundle.
+    /// Proven from the bundle (and, for compact bundles, the stored log).
     pub node_id: NodeId,
     /// `Ok` once a bulletin has vouched for this identifier; `Err` in the
     /// window before, or if it has been revoked.
@@ -300,6 +452,8 @@ pub struct ReceiverLimits {
     pub max_held_bytes_per_source: usize,
     /// Held bytes overall (globally oldest dropped).
     pub max_held_bytes: usize,
+    /// Bytes of compact bundles waiting for their key log (oldest dropped).
+    pub max_pending_bytes: usize,
 }
 
 impl Default for ReceiverLimits {
@@ -310,6 +464,7 @@ impl Default for ReceiverLimits {
             max_held_per_source: 1024,
             max_held_bytes_per_source: 8 << 20,
             max_held_bytes: 64 << 20,
+            max_pending_bytes: 4 << 20,
         }
     }
 }
@@ -331,6 +486,7 @@ struct KnownLog {
     inception: InceptionRecord,
     inception_sig: Vec<u8>,
     events: Vec<KeyEvent>,
+    current_pk: Vec<u8>,
 }
 
 /// How a presented log relates to the one a receiver holds.
@@ -360,6 +516,12 @@ struct Held {
     seq: u64,
 }
 
+struct Pending {
+    bundle: Bundle,
+    now: Option<u64>,
+    size: usize,
+}
+
 /// A node that receives bundles and bulletins, in any order.
 pub struct Receiver<K: KemScheme> {
     trust: TrustStore,
@@ -375,6 +537,8 @@ pub struct Receiver<K: KemScheme> {
     /// Every held bundle by arrival, for O(log n) global eviction.
     held_order: BTreeMap<u64, NodeId>,
     held_bytes: usize,
+    pending: VecDeque<Pending>,
+    pending_bytes: usize,
     /// Forks seen per identifier: evidence where the full log was held.
     forks: BTreeMap<NodeId, Option<Box<DuplicityEvidence>>>,
     tick: u64,
@@ -399,6 +563,8 @@ impl<K: KemScheme> Receiver<K> {
             held: BTreeMap::new(),
             held_order: BTreeMap::new(),
             held_bytes: 0,
+            pending: VecDeque::new(),
+            pending_bytes: 0,
             forks: BTreeMap::new(),
             tick: 0,
         }
@@ -472,6 +638,20 @@ impl<K: KemScheme> Receiver<K> {
         self.tick
     }
 
+    /// Mark a watermark as just used.
+    fn bump(&mut self, node_id: &NodeId) {
+        let t = self.touch();
+        if let Some(s) = self.logs.get_mut(node_id) {
+            self.lru.remove(&s.last_used);
+            self.lru.insert(t, *node_id);
+            if s.full.is_some() {
+                self.lru_full.remove(&s.last_used);
+                self.lru_full.insert(t, *node_id);
+            }
+            s.last_used = t;
+        }
+    }
+
     /// Compare a validated presented log with the one held for `node_id`.
     fn check_log(&self, node_id: &NodeId, m: &SelfAuthBlock, state: &ChainState) -> LogCheck {
         let seen = match self.logs.get(node_id) {
@@ -522,30 +702,93 @@ impl<K: KemScheme> Receiver<K> {
         now: Option<u64>,
     ) -> Result<Verdict, VerifyError> {
         let node_id = bundle.source_id;
-        let m = &bundle.self_auth;
-        let state = validate_material::<S>(m, &node_id)?;
-        check_ipn(&bundle.name, &m.inception)?;
-        match self.check_log(&node_id, m, &state) {
-            LogCheck::Stale => return Err(VerifyError::StaleKeyLog),
-            LogCheck::Fork(evidence) => {
-                // Keep the first evidence; fill it in if the first sighting
-                // came through a light watermark.
-                let slot = self.forks.entry(node_id).or_insert(None);
-                if slot.is_none() {
-                    *slot = evidence;
+        let protected = bundle.protected_bytes(S::SUITE);
+
+        match &bundle.material {
+            Some(m) => {
+                // Fast path: the log we already hold in full, presented again.
+                let known = self.logs.get(&node_id).and_then(|s| {
+                    s.full.as_ref().filter(|f| {
+                        bundle.log_ref.len == s.len
+                            && bundle.log_ref.head == s.head
+                            && m.rotations.len() as u32 == s.len
+                            && f.current_pk == m.current_public_key
+                            && f.inception == m.inception
+                    })
+                });
+                if let Some(full) = known {
+                    check_ipn(&bundle.name, &full.inception)?;
+                    if !S::verify(
+                        &full.current_pk,
+                        ctx::BIB,
+                        &protected,
+                        &bundle.bib.signature,
+                    ) {
+                        return Err(VerifyError::BibSignature);
+                    }
+                    self.bump(&node_id);
+                } else {
+                    let state = validate_material::<S>(m, &node_id)?;
+                    if state.log_ref() != bundle.log_ref {
+                        return Err(VerifyError::LogRefMismatch);
+                    }
+                    check_ipn(&bundle.name, &m.inception)?;
+                    match self.check_log(&node_id, m, &state) {
+                        LogCheck::Stale => return Err(VerifyError::StaleKeyLog),
+                        LogCheck::Fork(evidence) => {
+                            // Keep the first evidence; fill it in if the first
+                            // sighting came through a light watermark.
+                            let slot = self.forks.entry(node_id).or_insert(None);
+                            if slot.is_none() {
+                                *slot = evidence;
+                            }
+                            return Err(VerifyError::Duplicity);
+                        }
+                        check => {
+                            if !S::verify(
+                                &m.current_public_key,
+                                ctx::BIB,
+                                &protected,
+                                &bundle.bib.signature,
+                            ) {
+                                return Err(VerifyError::BibSignature);
+                            }
+                            self.store_log(node_id, m, &state, &check);
+                        }
+                    }
                 }
-                return Err(VerifyError::Duplicity);
             }
-            check => {
-                if !S::verify(
-                    &m.current_public_key,
-                    ctx::BIB,
-                    &bundle.protected_bytes(S::SUITE),
-                    &bundle.bib.signature,
-                ) {
-                    return Err(VerifyError::BibSignature);
+            None => {
+                let seen = self.logs.get(&node_id);
+                let len = seen.map(|s| s.len);
+                if let Some(l) = len {
+                    if bundle.log_ref.len < l {
+                        return Err(VerifyError::StaleKeyLog);
+                    }
                 }
-                self.store_log(node_id, m, &state, &check);
+                let full = seen.and_then(|s| {
+                    s.full
+                        .as_ref()
+                        .filter(|_| bundle.log_ref.len == s.len && bundle.log_ref.head == s.head)
+                });
+                match full {
+                    Some(full) => {
+                        check_ipn(&bundle.name, &full.inception)?;
+                        if !S::verify(
+                            &full.current_pk,
+                            ctx::BIB,
+                            &protected,
+                            &bundle.bib.signature,
+                        ) {
+                            return Err(VerifyError::BibSignature);
+                        }
+                        self.bump(&node_id);
+                    }
+                    None => {
+                        self.queue_pending(bundle, now);
+                        return Err(VerifyError::MaterialRequired);
+                    }
+                }
             }
         }
 
@@ -592,6 +835,7 @@ impl<K: KemScheme> Receiver<K> {
             inception: m.inception.clone(),
             inception_sig: m.inception_sig.clone(),
             events: m.rotations.clone(),
+            current_pk: m.current_public_key.clone(),
         }));
         match c {
             LogCheck::New => {
@@ -679,6 +923,46 @@ impl<K: KemScheme> Receiver<K> {
                 None => break,
             }
         }
+    }
+
+    fn queue_pending(&mut self, bundle: &Bundle, now: Option<u64>) {
+        let size = bundle.approx_size();
+        if size > self.limits.max_pending_bytes {
+            return;
+        }
+        self.pending_bytes += size;
+        self.pending.push_back(Pending {
+            bundle: bundle.clone(),
+            now,
+            size,
+        });
+        while self.pending_bytes > self.limits.max_pending_bytes {
+            match self.pending.pop_front() {
+                Some(p) => self.pending_bytes -= p.size,
+                None => break,
+            }
+        }
+    }
+
+    /// Re-try every compact bundle waiting for its key log. Returns the
+    /// verdicts of those that now bind; those still unbound stay queued, and
+    /// those that fail for any other reason are dropped. Call it after a full
+    /// bundle from a new source has been accepted.
+    pub fn retry_pending<S: SignatureScheme>(&mut self) -> Vec<Verdict> {
+        let queue = core::mem::take(&mut self.pending);
+        self.pending_bytes = 0;
+        let mut out = Vec::new();
+        for p in queue {
+            if let Ok(v) = self.accept_clock::<S>(&p.bundle, p.now) {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// Compact bundles waiting for their key log.
+    pub fn pending(&self) -> usize {
+        self.pending.len()
     }
 
     fn hold(&mut self, node_id: NodeId, bundle: &Bundle, now: Option<u64>) -> usize {
@@ -849,8 +1133,8 @@ impl<K: KemScheme> Receiver<K> {
         self.logs.get(node_id).map(|l| l.len)
     }
 
-    /// Whether this receiver holds an identifier's key log in full (can produce
-    /// checkable duplicity evidence for it).
+    /// Whether this receiver holds an identifier's key log in full (can verify
+    /// its compact bundles).
     pub fn holds_full_log(&self, node_id: &NodeId) -> bool {
         self.logs
             .get(node_id)
@@ -897,4 +1181,9 @@ impl<K: KemScheme> Drop for Receiver<K> {
             K::destroy(dk);
         }
     }
+}
+
+/// Digest helper for callers that key state by bundle (deduplication).
+pub fn bundle_digest(bundle: &Bundle, suite: u64) -> Digest {
+    h_parts(&[&bundle.protected_bytes(suite), &bundle.bib.signature])
 }

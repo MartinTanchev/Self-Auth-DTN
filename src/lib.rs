@@ -3,8 +3,8 @@
 //! A node's identifier is `H(inception_record)` (SHA-384), with KERI-style
 //! pre-committed key rotation, so identifier-to-key binding verifies offline
 //! from the bundle alone. DTKA bulletins still handle authorization
-//! (membership, peering, revocation) whenever they arrive; accumulated
-//! traffic from a bound sender is authorized retroactively.
+//! (membership, peering, revocation) whenever they arrive; traffic held from
+//! a bound sender is authorized retroactively.
 //!
 //! Backends: `--features pq` for FIPS 204 ML-DSA-87 or ML-DSA-65 (operational keys),
 //! RFC 8554 LM-OTS (establishment keys, in-crate) and FIPS 203 ML-KEM-1024.
@@ -63,19 +63,20 @@ pub mod prelude {
     pub use crate::kem::MockKem;
     pub use crate::keylog::{
         validate_material, verify_duplicity, ChainState, DuplicityEvidence, Identity, KeyEvent,
-        SelfAuthBlock, VerifyError,
+        LogRef, SelfAuthBlock, VerifyError,
     };
     pub use crate::naming::SourceName;
     pub use crate::rng::{CryptoRngCore, SeededRng};
     pub use crate::trust::{Applied, MemberRecord, OwnershipConflict, TrustError, TrustStore};
     pub use crate::verify::{
-        verify_binding, Bcb, Bib, Bundle, Payload, ReceivedPayload, Receiver, ReceiverLimits,
-        SendError, Sender, Verdict,
+        verify_binding, Bcb, Bib, Bundle, MaterialPolicy, MaterialSchedule, Payload,
+        ReceivedPayload, Receiver, ReceiverLimits, SendError, Sender, Verdict,
     };
     pub use crate::wire::{
-        adu_kind, decode_bcb, decode_bulletin, decode_bundle, decode_self_auth, encode_bcb,
-        encode_bulletin, encode_bundle, encode_self_auth, WireError, ADU_BULLETIN, ADU_BUNDLE,
-        SUITE_ML_DSA_65_LMOTS_SHA384, SUITE_ML_DSA_87_LMOTS_SHA384, SUITE_MOCK, WIRE_VERSION,
+        adu_kind, bundle_overhead, decode_bcb, decode_bulletin, decode_bundle, decode_self_auth,
+        encode_bcb, encode_bulletin, encode_bundle, encode_self_auth, suite_sizes, SuiteSizes,
+        WireError, ADU_BULLETIN, ADU_BUNDLE, PQ65_SIZES, PQ_SIZES, SUITE_ML_DSA_65_LMOTS_SHA384,
+        SUITE_ML_DSA_87_LMOTS_SHA384, SUITE_MOCK, WIRE_VERSION,
     };
 
     #[cfg(feature = "pq")]

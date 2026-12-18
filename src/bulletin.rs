@@ -73,9 +73,9 @@ pub enum BulletinBody {
         node_id: NodeId,
         reason: RevocationReason,
         /// When the compromise is believed to have begun (seconds, deployment
-        /// epoch). Receipt-time promotion uses this: accumulated bundles
+        /// epoch). Receipt-time promotion uses this: held bundles
         /// *received* before this instant remain promotable. Zero means
-        /// unknown, which conservatively voids the whole accumulated history.
+        /// unknown, which conservatively voids everything held.
         effective_at: u64,
     },
 }
@@ -282,7 +282,7 @@ impl<S: SignatureScheme> Authority<S> {
     }
 
     /// Withdraw trust in an identifier. Never expires. The compromise onset is
-    /// unknown, so receivers conservatively void the accumulated history.
+    /// unknown, so receivers conservatively void everything held.
     pub fn revoke(&mut self, node_id: &NodeId, reason: RevocationReason) -> Bulletin {
         self.revoke_effective(node_id, reason, 0)
     }

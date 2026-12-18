@@ -10,7 +10,8 @@
 //!    `MAX_KEY_EVENTS`.
 //! 3. Receiver state is bounded by `ReceiverLimits`: full key logs are demoted
 //!    to light watermarks, watermarks evicted least recently used first
-//!    (members never), held bundles bounded by count and bytes.
+//!    (members never), held bundles bounded by count and bytes, and the
+//!    pending queue of compact bundles by bytes.
 
 mod common;
 use common::*;
@@ -22,7 +23,7 @@ use self_auth_dtn::wire::{decode_self_auth, encode_self_auth, WireError};
 #[test]
 fn hostile_rotation_count_is_refused_before_allocating() {
     let q = Node::new(1, SourceName::SelfCertifying);
-    let mut encoded = encode_self_auth(&q.send(b"x").self_auth, 1);
+    let mut encoded = encode_self_auth(q.send(b"x").material.as_ref().unwrap(), 1);
     // With zero rotations the block ends in the empty rotations array (0x80).
     assert_eq!(encoded.pop(), Some(0x80));
     // Declare 2^24 events: array head with a 4-byte length, and no events.
@@ -54,13 +55,16 @@ fn key_log_at_the_cap_validates_and_longer_is_refused() {
         q.identity.rotate(&op, &next);
     }
     let full = q.send(b"at-cap");
-    assert_eq!(full.self_auth.rotations.len(), MAX_KEY_EVENTS);
+    assert_eq!(
+        full.material.as_ref().unwrap().rotations.len(),
+        MAX_KEY_EVENTS
+    );
     assert_eq!(verify_binding::<Sig>(&full).unwrap().0, q.id());
 
     // A log one event longer (here: a duplicated last event, which never gets
     // as far as its own checks) is refused on length alone.
     let mut long = full.clone();
-    let m = &mut long.self_auth;
+    let m = long.material.as_mut().unwrap();
     let last = m.rotations.last().unwrap().clone();
     m.rotations.push(last);
     assert_eq!(
@@ -173,6 +177,11 @@ fn a_light_watermark_still_refuses_stale_and_forked_logs() {
         rx.accept::<Sig>(&stale).unwrap_err(),
         VerifyError::StaleKeyLog
     );
+    // Without the full log, a compact bundle cannot be checked.
+    assert_eq!(
+        rx.accept::<Sig>(&q.send_compact(b"c")).unwrap_err(),
+        VerifyError::MaterialRequired
+    );
     // A fork (same inception, different first rotation) is still detected,
     // though without evidence.
     let (op, _) = rot_seeds(1, 7);
@@ -200,7 +209,7 @@ fn held_bundles_are_bounded_by_count_and_bytes() {
     let mut ids = Vec::new();
     for i in 0..5u16 {
         let s = sybil(i);
-        let tx = Sender::new(&s, SourceName::SelfCertifying);
+        let mut tx = Sender::new(&s, SourceName::SelfCertifying);
         for _ in 0..4 {
             let v = rx.accept::<Sig>(&tx.send_plain(&payload)).unwrap();
             assert!(v.held <= 2, "per-source bytes cap two 1000-byte payloads");
@@ -211,4 +220,21 @@ fn held_bundles_are_bounded_by_count_and_bytes() {
     // Global eviction dropped the oldest sources' bundles first.
     assert_eq!(rx.held(&ids[0]), 0);
     assert_eq!(rx.held(&ids[4]), 2);
+}
+
+#[test]
+fn the_pending_queue_is_bounded() {
+    let limits = ReceiverLimits {
+        max_pending_bytes: 3_000,
+        ..ReceiverLimits::default()
+    };
+    let (_, mut rx) = limited_receiver(limits);
+    let q = Node::new(1, SourceName::SelfCertifying);
+    for _ in 0..50 {
+        assert_eq!(
+            rx.accept::<Sig>(&q.send_compact(&[1u8; 500])).unwrap_err(),
+            VerifyError::MaterialRequired
+        );
+    }
+    assert!(rx.pending() <= 4, "pending {}", rx.pending());
 }

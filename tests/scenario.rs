@@ -65,6 +65,83 @@ fn window_before_the_bulletin() {
 }
 
 #[test]
+fn compact_bundles_verify_against_the_stored_log() {
+    let mut q = Node::new(1, SourceName::SelfCertifying);
+    let mut rx = receiver_for("mars-a", &[0u8; 32]);
+
+    // A compact bundle before any full one: kept pending, not lost.
+    let early = q.send_compact(b"early");
+    assert_eq!(
+        rx.accept::<Sig>(&early).unwrap_err(),
+        VerifyError::MaterialRequired
+    );
+    assert_eq!(rx.pending(), 1);
+
+    // A full bundle establishes the log; the pending one now binds.
+    rx.accept::<Sig>(&q.send(b"full")).unwrap();
+    let rebound = rx.retry_pending::<Sig>();
+    assert_eq!(rebound.len(), 1);
+    assert_eq!(
+        rebound[0].payload,
+        ReceivedPayload::Plain(b"early".to_vec())
+    );
+    assert_eq!(rx.pending(), 0);
+
+    // Steady state: compact bundles verify with one signature.
+    assert!(rx.accept::<Sig>(&q.send_compact(b"steady")).is_ok());
+    let mut bad = q.send_compact(b"steady");
+    bad.payload = Payload::Plain(b"tampered".to_vec());
+    assert_eq!(
+        rx.accept::<Sig>(&bad).unwrap_err(),
+        VerifyError::BibSignature
+    );
+    // A compact bundle cannot borrow another source's stored log.
+    let other = Node::new(2, SourceName::SelfCertifying);
+    let mut spoof = other.send_compact(b"spoof");
+    spoof.source_id = q.id();
+    spoof.log_ref = q.identity.log_ref();
+    assert_eq!(
+        rx.accept::<Sig>(&spoof).unwrap_err(),
+        VerifyError::BibSignature
+    );
+
+    // After a rotation, compact bundles name a log this receiver lacks until
+    // a full bundle brings it.
+    let (op, next) = rot_seeds(1, 0);
+    q.identity.rotate(&op, &next);
+    assert_eq!(
+        rx.accept::<Sig>(&q.send_compact(b"after")).unwrap_err(),
+        VerifyError::MaterialRequired
+    );
+    rx.accept::<Sig>(&q.send(b"full-after")).unwrap();
+    assert_eq!(rx.retry_pending::<Sig>().len(), 1);
+    assert!(rx.accept::<Sig>(&q.send_compact(b"after-2")).is_ok());
+}
+
+#[test]
+fn periodic_policy_schedule_survives_senders() {
+    let mut id = Identity::<Sig>::incept(&[3u8; 32], &[4u8; 32], b"");
+    let policy = MaterialPolicy::Periodic { burst: 2, every: 3 };
+    let mut s = Sender::with_policy(&id, SourceName::SelfCertifying, policy);
+    let full: Vec<bool> = (0..8).map(|_| !s.send_plain(b"x").is_compact()).collect();
+    assert_eq!(full, [true, true, false, false, true, false, false, true]);
+
+    // A new sender for the same identity continues the schedule...
+    let schedule = s.schedule();
+    let mut s = Sender::resume(&id, SourceName::SelfCertifying, schedule);
+    assert!(s.send_plain(b"x").is_compact());
+    let schedule = s.schedule();
+
+    // ...and a rotation restarts the burst.
+    let (op, next) = rot_seeds(3, 0);
+    id.rotate(&op, &next);
+    let mut s = Sender::resume(&id, SourceName::SelfCertifying, schedule);
+    assert!(!s.send_plain(b"x").is_compact());
+    assert!(!s.send_plain(b"x").is_compact());
+    assert!(s.send_plain(b"x").is_compact());
+}
+
+#[test]
 fn imposter_cannot_claim_another_identifier() {
     let victim = Node::new(1, SourceName::SelfCertifying);
     let attacker = Node::new(2, SourceName::SelfCertifying);
@@ -105,7 +182,7 @@ fn multiple_rotations_validate() {
     q.identity.rotate(&[143u8; 32], &[43u8; 32]);
 
     let bundle = q.send(b"payload");
-    assert_eq!(bundle.self_auth.rotations.len(), 2);
+    assert_eq!(bundle.material.as_ref().unwrap().rotations.len(), 2);
     assert_eq!(verify_binding::<Sig>(&bundle).unwrap().0, id);
 }
 
@@ -144,7 +221,7 @@ fn forged_rotation_is_rejected() {
 
     // Swap in a key that was never pre-committed.
     let (bogus, _) = <Sig as SignatureScheme>::keygen(&[77u8; 32]);
-    bundle.self_auth.rotations[0].revealed_public_key = bogus;
+    bundle.material.as_mut().unwrap().rotations[0].revealed_public_key = bogus;
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),
@@ -161,7 +238,7 @@ fn rotation_without_successor_possession_is_rejected() {
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let mut bundle = q.send(b"payload");
 
-    bundle.self_auth.rotations[0].signature = vec![0u8; 48];
+    bundle.material.as_mut().unwrap().rotations[0].signature = vec![0u8; 48];
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),
@@ -174,7 +251,7 @@ fn broken_chain_is_rejected() {
     let mut q = Node::new(1, SourceName::SelfCertifying);
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let mut bundle = q.send(b"payload");
-    bundle.self_auth.rotations[0].prior_event_hash = [0u8; 48];
+    bundle.material.as_mut().unwrap().rotations[0].prior_event_hash = [0u8; 48];
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),
@@ -187,7 +264,7 @@ fn out_of_order_event_is_rejected() {
     let mut q = Node::new(1, SourceName::SelfCertifying);
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let mut bundle = q.send(b"payload");
-    bundle.self_auth.rotations[0].event_index = 9;
+    bundle.material.as_mut().unwrap().rotations[0].event_index = 9;
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),
@@ -199,7 +276,7 @@ fn out_of_order_event_is_rejected() {
 fn tampered_inception_signature_is_rejected() {
     let q = Node::new(1, SourceName::SelfCertifying);
     let mut bundle = q.send(b"payload");
-    bundle.self_auth.inception_sig = vec![0u8; 48];
+    bundle.material.as_mut().unwrap().inception_sig = vec![0u8; 48];
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),
@@ -212,7 +289,7 @@ fn substituted_current_key_is_rejected() {
     let q = Node::new(1, SourceName::SelfCertifying);
     let mut bundle = q.send(b"payload");
     let (other, _) = <Sig as SignatureScheme>::keygen(&[88u8; 32]);
-    bundle.self_auth.current_public_key = other;
+    bundle.material.as_mut().unwrap().current_public_key = other;
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),

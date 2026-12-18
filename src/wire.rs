@@ -6,8 +6,8 @@
 //!
 //! Wire version 3 (crate 0.10): SHA-384 digests (48 bytes), hash-committed
 //! operational keys with the current key carried in full, LM-OTS
-//! establishment keys, no BCB nonce, CBOR text strings for names. Earlier
-//! versions are refused.
+//! establishment keys, an optional (compact) self-auth block, no BCB nonce,
+//! CBOR text strings for names. Earlier versions are refused.
 //!
 //! ```text
 //! self_auth = [ 3, alg_suite,
@@ -29,8 +29,8 @@
 //! lost is hop-by-hop checking by forwarders, which never parse payloads.
 //!
 //! ```text
-//! bundle   = [ 1, 3, alg_suite, source_id, name_tag, ipn, self_auth,
-//!              payload_tag, payload, bib_signature ]
+//! bundle   = [ 1, 3, alg_suite, source_id, name_tag, ipn, log_len, log_head,
+//!              self_auth / null, payload_tag, payload, bib_signature ]
 //! bulletin = [ 2, 3, issuer, seq, expires_at, body, signature ]
 //! body     = [ 1, node_id, has_ipn, ipn, kem_public_key, kem_epoch ]
 //!          | [ 2, peer_name, peer_root_key ]
@@ -38,19 +38,20 @@
 //! ```
 //!
 //! `self_auth` is the [`encode_self_auth`] bytes and a confidential `payload`
-//! the [`encode_bcb`] bytes, each as a byte string. `issuer` and `peer_name`
-//! are text strings. Readers refuse trailing bytes, unknown tags, other
-//! versions, and non-minimal integer encodings (so the wire form of a bundle
-//! is unique).
+//! the [`encode_bcb`] bytes, each as a byte string; a compact bundle carries
+//! `null` instead of `self_auth`. `issuer` and `peer_name` are text strings.
+//! Readers refuse trailing bytes, unknown tags, other versions, and
+//! non-minimal integer encodings (so the wire form of a bundle is unique).
 
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::bulletin::{Bulletin, BulletinBody, RevocationReason};
-use crate::hash::Digest;
+use crate::crypto::{OneTimeScheme, SignatureScheme};
+use crate::hash::{Digest, DIGEST_LEN};
 use crate::identity::InceptionRecord;
-use crate::keylog::KeyEvent;
+use crate::keylog::{KeyEvent, LogRef, SelfAuthBlock};
 use crate::naming::SourceName;
-use crate::verify::{Bcb, Bib, Bundle, Payload, SelfAuthBlock};
+use crate::verify::{Bcb, Bib, Bundle, Payload};
 
 /// Wire-format version this module reads and writes.
 pub const WIRE_VERSION: u64 = 3;
@@ -121,6 +122,8 @@ fn put_array(buf: &mut Vec<u8>, len: u64) {
     put_head(buf, 4, len);
 }
 
+const CBOR_NULL: u8 = 0xf6;
+
 /// Encode a self-auth block as the security-context parameter bytes.
 pub fn encode_self_auth(block: &SelfAuthBlock, alg_suite: u64) -> Vec<u8> {
     let mut buf = Vec::new();
@@ -167,7 +170,7 @@ pub fn encode_bcb(bcb: &Bcb) -> Vec<u8> {
 /// Encode a whole secured bundle for carriage as a bundle payload.
 pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
     let mut buf = Vec::new();
-    put_array(&mut buf, 10);
+    put_array(&mut buf, 12);
     put_uint(&mut buf, ADU_BUNDLE);
     put_uint(&mut buf, WIRE_VERSION);
     put_uint(&mut buf, alg_suite);
@@ -182,7 +185,12 @@ pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
             put_uint(&mut buf, n);
         }
     }
-    put_bstr(&mut buf, &encode_self_auth(&bundle.self_auth, alg_suite));
+    put_uint(&mut buf, bundle.log_ref.len as u64);
+    put_bstr(&mut buf, &bundle.log_ref.head);
+    match &bundle.material {
+        Some(m) => put_bstr(&mut buf, &encode_self_auth(m, alg_suite)),
+        None => buf.push(CBOR_NULL),
+    }
     match &bundle.payload {
         Payload::Plain(p) => {
             put_uint(&mut buf, 0);
@@ -247,6 +255,118 @@ pub fn encode_bulletin(b: &Bulletin) -> Vec<u8> {
 }
 
 // ---------------------------------------------------------------------------
+// Overhead, computed by encoding: the one source of truth for byte costs.
+// ---------------------------------------------------------------------------
+
+/// Byte sizes of one algorithm suite.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuiteSizes {
+    pub suite: u64,
+    /// Operational (and root) public key.
+    pub op_pk: usize,
+    /// Operational signature (the BIB, the inception signature).
+    pub op_sig: usize,
+    /// Establishment (one-time) public key.
+    pub est_pk: usize,
+    /// Establishment signature.
+    pub est_sig: usize,
+    /// KEM ciphertext.
+    pub kem_ct: usize,
+}
+
+/// ML-DSA-87 operational keys, LM-OTS establishment keys, ML-KEM-1024.
+pub const PQ_SIZES: SuiteSizes = SuiteSizes {
+    suite: crate::crypto::suite::ML_DSA_87_LMOTS_SHA384,
+    op_pk: crate::crypto::sizes::ML_DSA_87_PK,
+    op_sig: crate::crypto::sizes::ML_DSA_87_SIG,
+    est_pk: crate::crypto::sizes::LMOTS_PK,
+    est_sig: crate::crypto::sizes::LMOTS_SIG,
+    kem_ct: crate::crypto::sizes::ML_KEM_1024_CT,
+};
+
+/// ML-DSA-65 operational keys, LM-OTS establishment keys, ML-KEM-1024.
+pub const PQ65_SIZES: SuiteSizes = SuiteSizes {
+    suite: crate::crypto::suite::ML_DSA_65_LMOTS_SHA384,
+    op_pk: crate::crypto::sizes::ML_DSA_65_PK,
+    op_sig: crate::crypto::sizes::ML_DSA_65_SIG,
+    est_pk: crate::crypto::sizes::LMOTS_PK,
+    est_sig: crate::crypto::sizes::LMOTS_SIG,
+    kem_ct: crate::crypto::sizes::ML_KEM_1024_CT,
+};
+
+/// The sizes of suite `S` (KEM ciphertext supplied by the caller).
+pub fn suite_sizes<S: SignatureScheme>(kem_ct: usize) -> SuiteSizes {
+    SuiteSizes {
+        suite: S::SUITE,
+        op_pk: S::PK_LEN,
+        op_sig: S::SIG_LEN,
+        est_pk: <S::Establishment as OneTimeScheme>::PK_LEN,
+        est_sig: <S::Establishment as OneTimeScheme>::SIG_LEN,
+        kem_ct,
+    }
+}
+
+/// Bytes a carried bundle adds to a `payload_len`-byte payload: everything in
+/// [`encode_bundle`]'s output except the payload itself. Exact, because it
+/// encodes a bundle of the given shape.
+///
+/// `material`: a full bundle (identity material with `rotations` events and
+/// `metadata_len` bytes of inception metadata) or a compact one.
+pub fn bundle_overhead(
+    sizes: &SuiteSizes,
+    rotations: usize,
+    material: bool,
+    metadata_len: usize,
+    payload_len: usize,
+    confidential: bool,
+) -> usize {
+    let z = |n: usize| vec![0u8; n];
+    let d: Digest = [0u8; DIGEST_LEN];
+    let events: Vec<KeyEvent> = (1..=rotations)
+        .map(|i| KeyEvent {
+            event_index: i as u32,
+            revealed_public_key: z(sizes.est_pk),
+            operational_commitment: d,
+            next_commitment: d,
+            prior_event_hash: d,
+            signature: z(sizes.est_sig),
+        })
+        .collect();
+    let payload = if confidential {
+        Payload::Confidential(Bcb {
+            kem_ciphertext: z(sizes.kem_ct),
+            kem_epoch: 0,
+            sealed_payload: z(payload_len + crate::aead::TAG_LEN),
+        })
+    } else {
+        Payload::Plain(z(payload_len))
+    };
+    let bundle = Bundle {
+        source_id: d,
+        name: SourceName::SelfCertifying,
+        log_ref: LogRef {
+            len: rotations as u32,
+            head: d,
+        },
+        material: material.then(|| SelfAuthBlock {
+            inception: InceptionRecord {
+                first_public_key: z(sizes.op_pk),
+                next_commitment: d,
+                metadata: z(metadata_len),
+            },
+            inception_sig: z(sizes.op_sig),
+            rotations: events,
+            current_public_key: z(sizes.op_pk),
+        }),
+        payload,
+        bib: Bib {
+            signature: z(sizes.op_sig),
+        },
+    };
+    encode_bundle(&bundle, sizes.suite).len() - payload_len
+}
+
+// ---------------------------------------------------------------------------
 // Decoder
 // ---------------------------------------------------------------------------
 
@@ -264,6 +384,10 @@ impl<'a> Cur<'a> {
         let b = *self.d.get(self.p).ok_or(WireError::Truncated)?;
         self.p += 1;
         Ok(b)
+    }
+
+    fn peek(&self) -> Result<u8, WireError> {
+        self.d.get(self.p).copied().ok_or(WireError::Truncated)
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
@@ -355,6 +479,16 @@ impl<'a> Cur<'a> {
             return Err(WireError::Malformed);
         }
         Ok(len)
+    }
+
+    /// `null`, consumed, or `false` with nothing consumed.
+    fn null(&mut self) -> Result<bool, WireError> {
+        if self.peek()? == CBOR_NULL {
+            self.p += 1;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     fn done(&self) -> Result<(), WireError> {
@@ -469,10 +603,11 @@ pub fn adu_kind(bytes: &[u8]) -> Option<u64> {
 
 /// Decode a carried bundle. Returns the algorithm suite and the bundle. The
 /// suite inside the self-auth block must agree with the outer one. Nothing
-/// is verified here: hand the bundle to [`crate::verify::Receiver`].
+/// is verified here: hand the bundle to [`crate::verify::Receiver`], whose
+/// BIB check also binds the suite.
 pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
     let mut c = Cur { d: bytes, p: 0 };
-    if c.array()? != 10 || c.uint()? != ADU_BUNDLE {
+    if c.array()? != 12 || c.uint()? != ADU_BUNDLE {
         return Err(WireError::Malformed);
     }
     if c.uint()? != WIRE_VERSION {
@@ -485,10 +620,23 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
         (1, n) => SourceName::Ipn(n),
         _ => return Err(WireError::Malformed),
     };
-    let (inner_suite, self_auth) = decode_self_auth(c.string(2)?)?;
-    if inner_suite != alg_suite {
+    let len = c.uint()?;
+    if len > crate::keylog::MAX_KEY_EVENTS as u64 {
         return Err(WireError::Malformed);
     }
+    let log_ref = LogRef {
+        len: len as u32,
+        head: c.digest()?,
+    };
+    let material = if c.null()? {
+        None
+    } else {
+        let (inner_suite, block) = decode_self_auth(c.string(2)?)?;
+        if inner_suite != alg_suite {
+            return Err(WireError::Malformed);
+        }
+        Some(block)
+    };
     let payload = match c.uint()? {
         0 => Payload::Plain(c.bstr()?),
         1 => Payload::Confidential(decode_bcb(c.string(2)?)?),
@@ -501,7 +649,8 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
         Bundle {
             source_id,
             name,
-            self_auth,
+            log_ref,
+            material,
             payload,
             bib: Bib { signature },
         },
@@ -658,12 +807,33 @@ mod tests {
         enc.push(0);
         assert_eq!(decode_bcb(&enc), Err(WireError::Malformed));
     }
+
+    #[test]
+    fn compact_is_much_smaller_than_full() {
+        let full = bundle_overhead(&PQ_SIZES, 0, true, 16, 1024, false);
+        let compact = bundle_overhead(&PQ_SIZES, 0, false, 16, 1024, false);
+        assert!(compact < PQ_SIZES.op_sig + 128, "compact {compact}");
+        // Full adds the inception key and signature (the current key is the
+        // inception key at zero rotations, carried once).
+        assert!(full > compact + PQ_SIZES.op_pk + PQ_SIZES.op_sig);
+        assert!(full < compact + 2 * PQ_SIZES.op_pk + PQ_SIZES.op_sig);
+        // Each further carried rotation costs one LM-OTS key and signature
+        // plus three digests and framing: about 1.3 kB.
+        let one = bundle_overhead(&PQ_SIZES, 1, true, 16, 1024, false);
+        let two = bundle_overhead(&PQ_SIZES, 2, true, 16, 1024, false);
+        let per_rotation = two - one;
+        assert!(
+            (1300..1450).contains(&per_rotation),
+            "per rotation {per_rotation}"
+        );
+    }
+
     #[test]
     fn zero_rotation_current_key_has_one_encoding() {
         let block = SelfAuthBlock {
             inception: InceptionRecord {
                 first_public_key: vec![1, 2, 3],
-                next_commitment: [0u8; crate::hash::DIGEST_LEN],
+                next_commitment: [0u8; DIGEST_LEN],
                 metadata: vec![],
             },
             inception_sig: vec![4],
@@ -679,7 +849,7 @@ mod tests {
         put_uint(&mut long, 0);
         put_array(&mut long, 3);
         put_bstr(&mut long, &[1, 2, 3]);
-        put_bstr(&mut long, &[0u8; crate::hash::DIGEST_LEN]);
+        put_bstr(&mut long, &[0u8; DIGEST_LEN]);
         put_bstr(&mut long, &[]);
         put_bstr(&mut long, &[4]);
         put_bstr(&mut long, &[1, 2, 3]);
