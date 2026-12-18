@@ -53,10 +53,11 @@ fn main() {
     let kem_keygen = t.elapsed() / iters;
     let (ek, dk) = kem_kp;
 
+    let mut rng = self_auth_dtn::rng::SeededRng::from_seed(&[9u8; 32]);
     let t = Instant::now();
-    let mut enc = MlKem1024::encapsulate(&ek, &seed).expect("encapsulate");
+    let mut enc = MlKem1024::encapsulate(&ek, &mut rng).expect("encapsulate");
     for _ in 1..iters {
-        enc = MlKem1024::encapsulate(&ek, &seed).expect("encapsulate");
+        enc = MlKem1024::encapsulate(&ek, &mut rng).expect("encapsulate");
     }
     let encaps = t.elapsed() / iters;
     let (ct, ss_sender) = enc;

@@ -69,12 +69,11 @@ fn trailing_garbage_is_rejected() {
 fn unsupported_version_is_rejected() {
     let q = Node::new(1, SourceName::SelfCertifying);
     let mut encoded = encode_self_auth(&q.send(b"x").self_auth, SUITE_MOCK);
-    // The outer array head is one byte; the version uint follows it. Version 2
-    // encodes as the single byte 0x02. Both the pre-0.9 version 1 (whose
-    // events let the revealed key sign bundles) and an unknown version 3 are
-    // refused.
-    assert_eq!(encoded[1], 0x02);
-    for v in [0x01, 0x03] {
+    // The outer array head is one byte; the version uint follows it. Version 3
+    // encodes as the single byte 0x03. Earlier versions (1: the revealed key
+    // signed bundles; 2: BCB nonce) and an unknown version 4 are refused.
+    assert_eq!(encoded[1], 0x03);
+    for v in [0x01, 0x02, 0x04] {
         encoded[1] = v;
         assert_eq!(
             decode_self_auth(&encoded),
@@ -139,7 +138,12 @@ fn bcb_roundtrips_and_still_decrypts() {
 
     let sealed = sender_node
         .sender()
-        .send_confidential::<Kem>(&sender_trust, &dest.id(), b"secret", &[7u8; 32], [1u8; 12])
+        .send_confidential::<Kem, _>(
+            &sender_trust,
+            &dest.id(),
+            b"secret",
+            &mut SeededRng::from_seed(&[7u8; 32]),
+        )
         .unwrap();
 
     // Round-trip the BCB through its wire form and rebuild the bundle.
@@ -281,8 +285,13 @@ mod carriage {
             .unwrap();
         let s = Sender::new(&a, SourceName::Ipn(42));
         let bundle = if confidential {
-            s.send_confidential::<MockKem>(&trust, &b_id, b"secret", &[9u8; 32], [1u8; 12])
-                .unwrap()
+            s.send_confidential::<MockKem, _>(
+                &trust,
+                &b_id,
+                b"secret",
+                &mut SeededRng::from_seed(&[9u8; 32]),
+            )
+            .unwrap()
         } else {
             s.send_plain(b"hello")
         };

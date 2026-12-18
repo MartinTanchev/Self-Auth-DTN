@@ -133,8 +133,8 @@ impl KemScheme for CountingKem {
     fn keygen(seed: &[u8; 32]) -> (Vec<u8>, Self::DecapKey) {
         Kem::keygen(seed)
     }
-    fn encapsulate(encap_key: &[u8], seed: &[u8; 32]) -> Option<(Vec<u8>, [u8; 32])> {
-        Kem::encapsulate(encap_key, seed)
+    fn encapsulate<R: CryptoRngCore>(encap_key: &[u8], rng: &mut R) -> Option<(Vec<u8>, [u8; 32])> {
+        Kem::encapsulate(encap_key, rng)
     }
     fn decapsulate(decap_key: &Self::DecapKey, ciphertext: &[u8]) -> Option<[u8; 32]> {
         Kem::decapsulate(decap_key, ciphertext)

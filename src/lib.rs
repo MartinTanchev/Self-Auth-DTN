@@ -40,7 +40,6 @@ pub mod kem;
 pub mod keylog;
 pub mod mac;
 pub mod naming;
-#[cfg(feature = "pq")]
 pub mod rng;
 pub mod sha256;
 pub mod trust;
@@ -63,6 +62,7 @@ pub mod prelude {
         validate_material, verify_duplicity, Identity, KeyEvent, SelfAuthMaterial, VerifyError,
     };
     pub use crate::naming::SourceName;
+    pub use crate::rng::{CryptoRngCore, SeededRng};
     pub use crate::trust::{Applied, MemberRecord, TrustError, TrustStore};
     pub use crate::verify::{
         verify_binding, Bcb, Bib, Bundle, DuplicityEvidence, Payload, ReceivedPayload, Receiver,

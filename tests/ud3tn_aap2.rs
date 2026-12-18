@@ -121,7 +121,12 @@ fn window_promotion_and_confidentiality_through_aap2() {
     let sender = Sender::new(&a, SourceName::SelfCertifying);
     let plain = sender.send_plain(b"before the bulletin");
     let secret = sender
-        .send_confidential::<MockKem>(&a_trust, &b_id, b"for b only", &[8u8; 32], [9u8; 12])
+        .send_confidential::<MockKem, _>(
+            &a_trust,
+            &b_id,
+            b"for b only",
+            &mut SeededRng::from_seed(&[8u8; 32]),
+        )
         .unwrap();
     let a_member = authority.announce_member(&a.node_id(), None, &a_kem);
 

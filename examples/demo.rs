@@ -154,12 +154,11 @@ fn main() {
     let dest_id = dest.node_id();
 
     let mut sender_trust = TrustStore::new("agency-a", agency_a.root_public_key());
-    let attempt = Sender::new(&rover_b, SourceName::SelfCertifying).send_confidential::<Kem>(
+    let attempt = Sender::new(&rover_b, SourceName::SelfCertifying).send_confidential::<Kem, _>(
         &sender_trust,
         &dest_id,
         b"classified",
-        &[7u8; 32],
-        [1u8; 12],
+        &mut SeededRng::from_seed(&[7u8; 32]),
     );
     match attempt {
         Err(SendError::NoDestinationKey) => {
@@ -177,12 +176,11 @@ fn main() {
         .apply::<Sig>(&agency_a.announce_member(&dest_id, None, &dest_kem_pub))
         .unwrap();
     let sealed = Sender::new(&rover_b, SourceName::SelfCertifying)
-        .send_confidential::<Kem>(
+        .send_confidential::<Kem, _>(
             &sender_trust,
             &dest_id,
             b"classified",
-            &[7u8; 32],
-            [1u8; 12],
+            &mut SeededRng::from_seed(&[7u8; 32]),
         )
         .expect("destination key now known");
     println!();

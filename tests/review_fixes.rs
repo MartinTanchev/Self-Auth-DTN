@@ -40,7 +40,12 @@ fn lifted_bcb_does_not_open_under_another_identifier() {
     let (_, a, m, b_id, mut rx, view) = setup();
 
     let original = Sender::new(&a, SourceName::SelfCertifying)
-        .send_confidential::<MockKem>(&view, &b_id, b"from A", &[9u8; 32], [1u8; 12])
+        .send_confidential::<MockKem, _>(
+            &view,
+            &b_id,
+            b"from A",
+            &mut SeededRng::from_seed(&[9u8; 32]),
+        )
         .unwrap();
     let v = rx.accept_at::<MockSig>(&original, 10).unwrap();
     assert_eq!(v.payload, ReceivedPayload::Decrypted(b"from A".to_vec()));

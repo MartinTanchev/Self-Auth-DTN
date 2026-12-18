@@ -1,11 +1,22 @@
-//! Deterministic RNG bridging the crate's 32-byte-seed keygen API to the
-//! FIPS crates' `CryptoRngCore`, backed by `rand_chacha`'s `ChaCha20Rng`
-//! (compiled under `pq` only). Seed hygiene is the caller's job.
+//! Randomness.
+//!
+//! - [`SeededRng`]: a deterministic ChaCha20 DRBG that bridges the crate's
+//!   32-byte-seed key-generation API to the FIPS crates' `CryptoRngCore`.
+//!   Same seed, same keys, on every backend. Seed hygiene is the caller's job.
+//! - Fresh randomness (KEM encapsulation) comes from the caller as any
+//!   [`CryptoRngCore`]: a hardware RNG on bare metal, or `OsRng` under `std`.
+//!   Tests use a [`SeededRng`] for reproducibility; production code must not
+//!   reuse a seed for encapsulation.
 
 use rand_chacha::ChaCha20Rng;
+pub use rand_core::CryptoRngCore;
 use rand_core::{CryptoRng, Error, RngCore, SeedableRng};
 
-/// Deterministic generator: same seed, same keys, on every backend.
+/// The OS RNG, under `std`.
+#[cfg(feature = "std")]
+pub use rand_core::OsRng;
+
+/// Deterministic generator: same seed, same output.
 pub struct SeededRng(ChaCha20Rng);
 
 impl SeededRng {

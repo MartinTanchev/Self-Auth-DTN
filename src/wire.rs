@@ -13,8 +13,9 @@
 //!       next_commitment, prior_event_hash, signature ] ... ] ]
 //! ```
 //!
-//! Version 2 (crate 0.9) added `operational_public_key`; version 1 logs are
-//! refused, because their events let the revealed key sign bundles.
+//! Version 3 dropped the BCB nonce (every bundle has a one-time key, so the
+//! nonce is fixed). Version 2 (crate 0.9) added `operational_public_key`;
+//! earlier versions are refused.
 //!
 //! # Carriage as a payload
 //!
@@ -37,7 +38,6 @@
 //! `payload` the [`encode_bcb`] bytes, each as a byte string. Text fields are
 //! UTF-8 byte strings. Readers refuse trailing bytes and unknown tags.
 
-use crate::aead::NONCE_LEN;
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::bulletin::{Bulletin, BulletinBody, RevocationReason};
@@ -47,7 +47,7 @@ use crate::naming::SourceName;
 use crate::verify::{Bcb, Bib, Bundle, Payload, SelfAuthBlock};
 
 /// Wire-format version this module reads and writes.
-pub const WIRE_VERSION: u64 = 2;
+pub const WIRE_VERSION: u64 = 3;
 
 /// Carriage tag: a whole secured bundle ([`encode_bundle`]).
 pub const ADU_BUNDLE: u64 = 1;
@@ -136,10 +136,9 @@ pub fn encode_self_auth(block: &SelfAuthBlock, alg_suite: u64) -> Vec<u8> {
 /// Encode a confidentiality block.
 pub fn encode_bcb(bcb: &Bcb) -> Vec<u8> {
     let mut buf = Vec::new();
-    put_array(&mut buf, 4);
+    put_array(&mut buf, 3);
     put_bstr(&mut buf, &bcb.kem_ciphertext);
     put_uint(&mut buf, bcb.kem_epoch);
-    put_bstr(&mut buf, &bcb.nonce);
     put_bstr(&mut buf, &bcb.sealed_payload);
     buf
 }
@@ -403,19 +402,16 @@ pub fn decode_self_auth(bytes: &[u8]) -> Result<(u64, SelfAuthBlock), WireError>
 /// Decode a confidentiality block.
 pub fn decode_bcb(bytes: &[u8]) -> Result<Bcb, WireError> {
     let mut c = Cur { d: bytes, p: 0 };
-    if c.array()? != 4 {
+    if c.array()? != 3 {
         return Err(WireError::Malformed);
     }
     let kem_ciphertext = c.bstr()?;
     let kem_epoch = c.uint()?;
-    let nonce_v = c.bstr()?;
     let sealed_payload = c.bstr()?;
     c.done()?;
-    let nonce: [u8; NONCE_LEN] = nonce_v.try_into().map_err(|_| WireError::Malformed)?;
     Ok(Bcb {
         kem_ciphertext,
         kem_epoch,
-        nonce,
         sealed_payload,
     })
 }
@@ -564,15 +560,9 @@ mod tests {
         let bcb = Bcb {
             kem_ciphertext: vec![1, 2, 3],
             kem_epoch: 8600,
-            nonce: [7u8; NONCE_LEN],
             sealed_payload: vec![9; 40],
         };
-        let enc = encode_bcb(&bcb);
-        let dec = decode_bcb(&enc).unwrap();
-        assert_eq!(dec.kem_ciphertext, bcb.kem_ciphertext);
-        assert_eq!(dec.kem_epoch, bcb.kem_epoch);
-        assert_eq!(dec.nonce, bcb.nonce);
-        assert_eq!(dec.sealed_payload, bcb.sealed_payload);
+        assert_eq!(decode_bcb(&encode_bcb(&bcb)).unwrap(), bcb);
     }
 
     #[test]
@@ -580,7 +570,6 @@ mod tests {
         let bcb = Bcb {
             kem_ciphertext: vec![1, 2, 3],
             kem_epoch: 0,
-            nonce: [7u8; NONCE_LEN],
             sealed_payload: vec![9; 40],
         };
         let enc = encode_bcb(&bcb);
@@ -592,7 +581,6 @@ mod tests {
         let bcb = Bcb {
             kem_ciphertext: vec![1],
             kem_epoch: 0,
-            nonce: [0u8; NONCE_LEN],
             sealed_payload: vec![2],
         };
         let mut enc = encode_bcb(&bcb);

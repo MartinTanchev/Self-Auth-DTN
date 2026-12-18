@@ -15,6 +15,7 @@ use crate::identity::{InceptionRecord, NodeId};
 use crate::kem::KemScheme;
 use crate::keylog::{validate_chain, Identity, KeyEvent, VerifyError};
 use crate::naming::SourceName;
+use crate::rng::CryptoRngCore;
 use crate::sha256::sha256;
 use crate::trust::{Applied, MemberRecord, TrustError, TrustStore};
 use alloc::collections::{BTreeMap, VecDeque};
@@ -30,6 +31,11 @@ pub struct SelfAuthBlock {
     pub current_public_key: Vec<u8>,
 }
 
+/// The AEAD nonce. Every bundle encrypts under a fresh one-time key from its
+/// own encapsulation, so a fixed nonce is safe and removes a parameter the
+/// caller could get wrong.
+pub const BCB_NONCE: [u8; NONCE_LEN] = [0u8; NONCE_LEN];
+
 /// A Block Confidentiality Block: the per-bundle key, encapsulated under the
 /// destination's KEM key, plus the sealed payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -41,7 +47,6 @@ pub struct Bcb {
     /// decapsulation key can no longer read the payload: forward secrecy,
     /// and the reason the secrecy window is floored by bundle lifetime.
     pub kem_epoch: u64,
-    pub nonce: [u8; NONCE_LEN],
     /// `ciphertext || tag`.
     pub sealed_payload: Vec<u8>,
 }
@@ -115,7 +120,6 @@ impl Bundle {
                 buf.push(1);
                 buf.extend_from_slice(&sha256(&bcb.kem_ciphertext));
                 buf.extend_from_slice(&bcb.kem_epoch.to_be_bytes());
-                buf.extend_from_slice(&bcb.nonce);
                 buf.extend_from_slice(&sha256(&bcb.sealed_payload));
             }
         }
@@ -213,14 +217,14 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
     }
 
     /// An authenticated *and confidential* bundle. Requires the destination's
-    /// KEM key, which must already have arrived by bulletin.
-    pub fn send_confidential<K: KemScheme>(
+    /// KEM key, which must already have arrived by bulletin, and fresh
+    /// randomness for the encapsulation.
+    pub fn send_confidential<K: KemScheme, R: CryptoRngCore>(
         &self,
         trust: &TrustStore,
         destination: &NodeId,
         payload: &[u8],
-        kem_seed: &[u8; 32],
-        nonce: [u8; NONCE_LEN],
+        rng: &mut R,
     ) -> Result<Bundle, SendError> {
         let (kem_epoch, dest_kem) = trust
             .kem_key_for(destination)
@@ -228,19 +232,18 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
 
         // Fresh one-time key for this bundle only.
         let (kem_ciphertext, mut shared) =
-            K::encapsulate(dest_kem, kem_seed).ok_or(SendError::Encapsulation)?;
+            K::encapsulate(dest_kem, rng).ok_or(SendError::Encapsulation)?;
 
         // Associated data binds the sealed payload to its source identifier,
         // the epoch and the encapsulation (see `bcb_aad`).
         let aad = bcb_aad(&self.id.node_id(), kem_epoch, &kem_ciphertext);
-        let sealed_payload = aead::seal(&shared, &nonce, &aad, payload);
+        let sealed_payload = aead::seal(&shared, &BCB_NONCE, &aad, payload);
         // One-time key: wipe it the moment it has served its purpose.
         crate::mac::wipe(&mut shared);
 
         Ok(self.finish(Payload::Confidential(Bcb {
             kem_ciphertext,
             kem_epoch,
-            nonce,
             sealed_payload,
         })))
     }
@@ -508,7 +511,7 @@ impl<K: KemScheme> Receiver<K> {
                     Some(mut shared) => {
                         let aad = bcb_aad(&bundle.source_id, bcb.kem_epoch, &bcb.kem_ciphertext);
                         let outcome =
-                            match aead::open(&shared, &bcb.nonce, &aad, &bcb.sealed_payload) {
+                            match aead::open(&shared, &BCB_NONCE, &aad, &bcb.sealed_payload) {
                                 Ok(pt) => ReceivedPayload::Decrypted(pt),
                                 Err(_) => ReceivedPayload::Undecryptable,
                             };

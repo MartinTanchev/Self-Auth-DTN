@@ -24,6 +24,7 @@
 //! (ML-DSA-65 / ML-KEM-1024). Both ends must use the same build.
 
 use self_auth_dtn::prelude::*;
+use self_auth_dtn::rng::OsRng;
 use self_auth_dtn::sha256::sha256;
 use self_auth_dtn::ud3tn::Aap2Client;
 use self_auth_dtn::verify::Sender;
@@ -271,14 +272,9 @@ fn cmd_send(a: &Args) {
         let bundle = match &dest_id {
             None => sender.send_plain(text.as_bytes()),
             Some(dest) => {
-                // Fresh per bundle: encapsulation seed and nonce.
-                let salt = format!("{}:{}:{}", a.name, now_nanos(), i);
-                let kem_seed = sha256(format!("kem-seed:{salt}").as_bytes());
-                let nonce_full = sha256(format!("nonce:{salt}").as_bytes());
-                let mut nonce = [0u8; 12];
-                nonce.copy_from_slice(&nonce_full[..12]);
+                // Fresh encapsulation randomness from the OS for every bundle.
                 sender
-                    .send_confidential::<Kem>(&trust, dest, text.as_bytes(), &kem_seed, nonce)
+                    .send_confidential::<Kem, _>(&trust, dest, text.as_bytes(), &mut OsRng)
                     .unwrap_or_else(|e| {
                         eprintln!("seal: {e:?}");
                         exit(1)
@@ -298,13 +294,6 @@ fn cmd_send(a: &Args) {
     if a.bulletins == "last" {
         ship_bulletin(&mut ep);
     }
-}
-
-fn now_nanos() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0)
 }
 
 fn cmd_revoke(a: &Args) {

@@ -6,8 +6,7 @@
 
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
-#[cfg(feature = "mock")]
-use crate::sha256::sha256;
+use crate::rng::CryptoRngCore;
 
 /// A key-encapsulation mechanism.
 pub trait KemScheme {
@@ -19,13 +18,19 @@ pub trait KemScheme {
     const IS_MOCK: bool = false;
 
     /// Generate an (encapsulation key, decapsulation key) pair,
-    /// deterministically from `seed`. Seed hygiene is the caller's job.
+    /// deterministically from `seed`. Long-term keys: seed hygiene is the
+    /// caller's job.
     fn keygen(seed: &[u8; 32]) -> (Vec<u8>, Self::DecapKey);
 
-    /// Encapsulate a fresh shared secret under `encap_key`, with entropy
-    /// drawn deterministically from `seed`. Returns `(ciphertext,
+    /// Encapsulate a fresh shared secret under `encap_key`, drawing the
+    /// encapsulation randomness from `rng`. Returns `(ciphertext,
     /// shared_secret)`.
-    fn encapsulate(encap_key: &[u8], seed: &[u8; 32]) -> Option<(Vec<u8>, [u8; 32])>;
+    ///
+    /// The randomness must never repeat. Repeating it toward one destination
+    /// repeats the payload key; repeating it toward two destinations lets
+    /// either one, having decapsulated, derive the other's shared secret.
+    /// That is why this takes an RNG and not a seed.
+    fn encapsulate<R: CryptoRngCore>(encap_key: &[u8], rng: &mut R) -> Option<(Vec<u8>, [u8; 32])>;
 
     /// Recover the shared secret from `ciphertext`.
     fn decapsulate(decap_key: &Self::DecapKey, ciphertext: &[u8]) -> Option<[u8; 32]>;
@@ -49,20 +54,19 @@ impl KemScheme for MockKem {
         (seed.to_vec(), *seed)
     }
 
-    fn encapsulate(encap_key: &[u8], seed: &[u8; 32]) -> Option<(Vec<u8>, [u8; 32])> {
-        // The "ciphertext" is just the ephemeral seed.
-        let ct = seed.to_vec();
-        let mut buf = Vec::with_capacity(encap_key.len() + ct.len());
-        buf.extend_from_slice(encap_key);
+    fn encapsulate<R: CryptoRngCore>(encap_key: &[u8], rng: &mut R) -> Option<(Vec<u8>, [u8; 32])> {
+        // The "ciphertext" is just the ephemeral randomness.
+        let mut ct = [0u8; 32];
+        rng.fill_bytes(&mut ct);
+        let mut buf = encap_key.to_vec();
         buf.extend_from_slice(&ct);
-        Some((ct, sha256(&buf)))
+        Some((ct.to_vec(), crate::sha256::sha256(&buf)))
     }
 
     fn decapsulate(decap_key: &Self::DecapKey, ciphertext: &[u8]) -> Option<[u8; 32]> {
-        let mut buf = Vec::with_capacity(decap_key.len() + ciphertext.len());
-        buf.extend_from_slice(decap_key);
+        let mut buf = decap_key.to_vec();
         buf.extend_from_slice(ciphertext);
-        Some(sha256(&buf))
+        Some(crate::sha256::sha256(&buf))
     }
 
     fn destroy(secret: &mut Self::DecapKey) {
@@ -71,8 +75,7 @@ impl KemScheme for MockKem {
 }
 
 // ---------------------------------------------------------------------------
-// Real post-quantum backend: FIPS-203 ML-KEM-1024 via the `fips203` crate.
-// Parameter set per CNSA 2.0, which approves only ML-KEM-1024.
+// Real post-quantum backend: FIPS 203 ML-KEM-1024 via the `fips203` crate.
 //
 // Compiled only under `--features pq`. If your installed fips203 version uses
 // different type or constant names, this is the single place to adjust.
@@ -92,13 +95,12 @@ impl KemScheme for MlKem1024 {
         (ek.into_bytes().to_vec(), dk)
     }
 
-    fn encapsulate(encap_key: &[u8], seed: &[u8; 32]) -> Option<(Vec<u8>, [u8; 32])> {
+    fn encapsulate<R: CryptoRngCore>(encap_key: &[u8], rng: &mut R) -> Option<(Vec<u8>, [u8; 32])> {
         use fips203::traits::{Encaps, SerDes};
 
         let ek_bytes: [u8; fips203::ml_kem_1024::EK_LEN] = encap_key.try_into().ok()?;
         let ek = fips203::ml_kem_1024::EncapsKey::try_from_bytes(ek_bytes).ok()?;
-        let mut rng = crate::rng::SeededRng::from_seed(seed);
-        let (ssk, ct) = ek.try_encaps_with_rng(&mut rng).ok()?;
+        let (ssk, ct) = ek.try_encaps_with_rng(rng).ok()?;
         Some((ct.into_bytes().to_vec(), ssk.into_bytes()))
     }
 
@@ -115,12 +117,16 @@ impl KemScheme for MlKem1024 {
 #[cfg(all(test, feature = "mock"))]
 mod tests {
     use super::*;
+    use crate::rng::SeededRng;
 
     #[test]
     fn mock_kem_roundtrip() {
         let (ek, dk) = MockKem::keygen(&[1u8; 32]);
-        let (ct, ss_sender) = MockKem::encapsulate(&ek, &[2u8; 32]).unwrap();
-        let ss_receiver = MockKem::decapsulate(&dk, &ct).unwrap();
-        assert_eq!(ss_sender, ss_receiver);
+        let mut rng = SeededRng::from_seed(&[2u8; 32]);
+        let (ct, ss_sender) = MockKem::encapsulate(&ek, &mut rng).unwrap();
+        assert_eq!(MockKem::decapsulate(&dk, &ct).unwrap(), ss_sender);
+        // Fresh randomness per call.
+        let (ct2, _) = MockKem::encapsulate(&ek, &mut rng).unwrap();
+        assert_ne!(ct, ct2);
     }
 }

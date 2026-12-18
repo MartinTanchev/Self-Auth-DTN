@@ -212,12 +212,11 @@ fn confidentiality_requires_the_destination_key() {
     let mut sender_trust = TrustStore::new("mars-a", authority.root_public_key());
 
     // Before the destination's bulletin arrives, we cannot encrypt to it.
-    let attempt = sender_node.sender().send_confidential::<Kem>(
+    let attempt = sender_node.sender().send_confidential::<Kem, _>(
         &sender_trust,
         &dest.id(),
         b"secret",
-        &[7u8; 32],
-        [1u8; 12],
+        &mut SeededRng::from_seed(&[7u8; 32]),
     );
     assert_eq!(attempt.unwrap_err(), SendError::NoDestinationKey);
 
@@ -233,7 +232,12 @@ fn confidentiality_requires_the_destination_key() {
     // Now confidentiality is possible.
     let sealed = sender_node
         .sender()
-        .send_confidential::<Kem>(&sender_trust, &dest.id(), b"secret", &[7u8; 32], [1u8; 12])
+        .send_confidential::<Kem, _>(
+            &sender_trust,
+            &dest.id(),
+            b"secret",
+            &mut SeededRng::from_seed(&[7u8; 32]),
+        )
         .expect("destination key now known");
 
     // A bystander holding the wrong decapsulation key sees the binding verify
@@ -267,7 +271,12 @@ fn confidential_bundle_integrity_is_publicly_checkable() {
 
     let mut sealed = sender_node
         .sender()
-        .send_confidential::<Kem>(&sender_trust, &dest.id(), b"secret", &[7u8; 32], [1u8; 12])
+        .send_confidential::<Kem, _>(
+            &sender_trust,
+            &dest.id(),
+            b"secret",
+            &mut SeededRng::from_seed(&[7u8; 32]),
+        )
         .unwrap();
 
     // An intermediate router, holding no keys at all, can still verify binding.
@@ -644,7 +653,12 @@ fn bundle_outliving_its_epoch_is_undecryptable() {
     trust_old.apply::<Sig>(&b0).unwrap();
     let sealed_e0 = sender_node
         .sender()
-        .send_confidential::<Kem>(&trust_old, &dest.id(), b"old-epoch", &[5u8; 32], [1u8; 12])
+        .send_confidential::<Kem, _>(
+            &trust_old,
+            &dest.id(),
+            b"old-epoch",
+            &mut SeededRng::from_seed(&[5u8; 32]),
+        )
         .unwrap();
 
     // A sender holding both bulletins seals under the newest epoch, 100.
@@ -653,7 +667,12 @@ fn bundle_outliving_its_epoch_is_undecryptable() {
     trust_new.apply::<Sig>(&b100).unwrap();
     let sealed_e100 = sender_node
         .sender()
-        .send_confidential::<Kem>(&trust_new, &dest.id(), b"new-epoch", &[6u8; 32], [2u8; 12])
+        .send_confidential::<Kem, _>(
+            &trust_new,
+            &dest.id(),
+            b"new-epoch",
+            &mut SeededRng::from_seed(&[6u8; 32]),
+        )
         .unwrap();
 
     // The destination holds both decapsulation keys and reads both bundles.

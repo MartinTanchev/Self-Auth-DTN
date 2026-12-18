@@ -16,12 +16,13 @@ exclude = ["scenarios/"]
 [features]
 default = ["std"]
 # The library is `no_std` + `alloc` without this feature (embedded BPAs such
-# as uD3TN on bare metal or an RTOS). `std` adds nothing to the protocol; it
-# only lets ML-DSA signing draw hedging randomness from the OS (FIPS 204
-# hedged mode). Without `std`, ML-DSA signs in the FIPS 204 deterministic
-# mode (rnd = 0^32). Check a no_std build with:
+# as uD3TN on bare metal or an RTOS). `std` adds no protocol behaviour: it lets
+# ML-DSA signing draw hedging randomness from the OS (FIPS 204 hedged mode)
+# and exposes `rand_core::OsRng` for callers. Without `std`, ML-DSA signs in
+# the FIPS 204 deterministic mode and callers pass their own RNG wherever
+# fresh randomness is needed (KEM encapsulation). Check a no_std build with:
 #   cargo build --no-default-features --features pq --target thumbv7em-none-eabihf
-std = ["fips204?/default-rng"]
+std = ["fips204?/default-rng", "rand_core/getrandom"]
 # AAP 2.0 client for the uD3TN bundle agent (src/ud3tn), plus the
 # `ud3tn_node` example. See integrations/ud3tn/README.md.
 ud3tn = ["std"]
@@ -36,7 +37,7 @@ mock = []
 # Key generation is deterministic from the caller's 32-byte seed via an
 # in-crate ChaCha20 DRBG (`rng`), so the seed parameter is honest on every
 # backend.
-pq = ["dep:fips204", "dep:fips203", "dep:rand_core", "dep:rand_chacha"]
+pq = ["dep:fips204", "dep:fips203"]
 
 [dependencies]
 # AEAD: RustCrypto's ChaCha20-Poly1305, independently audited (NCC Group).
@@ -47,8 +48,10 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 # `std` asks for it. Both crates are no_std and allocation-free.
 fips204 = { version = "0.4", optional = true, default-features = false, features = ["ml-dsa-65"] }
 fips203 = { version = "0.4", optional = true, default-features = false, features = ["ml-kem-1024"] }
-rand_core = { version = "0.6", optional = true, default-features = false }
-rand_chacha = { version = "0.3", optional = true, default-features = false }
+# RNG traits (callers pass a CryptoRngCore for encapsulation) and the seeded
+# ChaCha20 DRBG behind deterministic key generation.
+rand_core = { version = "0.6", default-features = false }
+rand_chacha = { version = "0.3", default-features = false }
 
 [dev-dependencies]
 # The crate's own tests and examples run on the mock backends.
