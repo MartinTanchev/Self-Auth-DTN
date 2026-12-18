@@ -4,55 +4,55 @@
 //!
 //! Two kinds of key. *Establishment* keys control the identifier: each one is
 //! pre-committed by hash, revealed by exactly one rotation event, signs that
-//! event and nothing else, and is then destroyed. *Operational* keys sign
-//! bundles: each rotation event designates one, and the inception key serves
-//! as the first.
+//! event and nothing else, and is then destroyed. They are one-time
+//! signature keys (`S::Establishment`, LM-OTS on the real suite), so "signs
+//! exactly once" is the scheme's own contract. *Operational* keys sign
+//! bundles: the inception record names the first one in full, and each
+//! rotation event commits to the next one by hash. The full operational key
+//! travels with the bundle and is checked against the newest commitment.
 //!
 //! A rotation is valid if the revealed establishment key matches the previous
 //! commitment and signs the event. A thief with the operational key can
 //! impersonate only until the next rotation (or a revocation) propagates, and
-//! cannot fork the log: every past event was signed by an establishment key
-//! that no longer exists. Taking the identity requires the pre-committed
-//! successor, which is inherent to pre-rotation. Receivers enforce the
-//! propagation bound and detect forks by keeping the key log they first saw
-//! (`verify::Receiver`).
-//!
-//! Before 0.9 the revealed key also signed bundles. A thief holding it after a
-//! rotation could re-sign that rotation event with its own successor, extend
-//! the fork past the real log, and take the identifier over
-//! (`tests/fork_takeover.rs` keeps that attack as a regression test).
+//! cannot fork the log: operational keys cannot sign events at all, and every
+//! past event was signed by an establishment key that no longer exists.
+//! Taking the identity requires the pre-committed successor, which is
+//! inherent to pre-rotation. Receivers enforce the propagation bound and
+//! detect forks by keeping the key log they first saw (`verify::Receiver`).
 
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::codec;
-use crate::crypto::{ctx, SignatureScheme};
+use crate::crypto::{ctx, OneTimeScheme, SignatureScheme};
+use crate::hash::{h, Digest};
 use crate::identity::{InceptionRecord, NodeId};
-use crate::sha256::sha256;
 
 /// Maximum rotation events a key log may carry. Every event costs one
-/// signature verification per bundle and up to ~7 kB on the wire, so an
-/// unbounded log is a CPU and memory lever for anyone who can mint an
-/// identifier. 64 rotations is 5 years of monthly rotation or 16 years of
-/// quarterly; past it, the holder re-incepts.
+/// one-time-signature verification at first contact and about 1.4 kB on the
+/// wire whenever the full log travels. 64 rotations is 5 years of monthly
+/// rotation or 16 years of quarterly; past it, the holder re-incepts.
 pub const MAX_KEY_EVENTS: usize = 64;
+
+/// The establishment scheme of signature suite `S`.
+pub type Est<S> = <S as SignatureScheme>::Establishment;
 
 /// A single rotation event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct KeyEvent {
     /// 1-based position in the chain (event 0 is the inception record).
     pub event_index: u32,
-    /// The establishment key revealed by this rotation. Must match the prior
-    /// commitment. It signs this event and is then destroyed.
+    /// The establishment (one-time) key revealed by this rotation. Must match
+    /// the prior commitment. It signs this event and is then destroyed.
     pub revealed_public_key: Vec<u8>,
-    /// The operational key that signs bundles until the next rotation. Must
-    /// differ from the revealed key and from the committed successor.
-    pub operational_public_key: Vec<u8>,
+    /// Commitment to the operational key that signs bundles until the next
+    /// rotation: `H(operational_pk)`. The key itself travels in the bundle.
+    pub operational_commitment: Digest,
     /// Commitment to the *next* establishment key: `H(next_public_key)`.
-    pub next_commitment: [u8; 32],
-    /// Hash of the prior event's canonical body, chaining the log together.
-    pub prior_event_hash: [u8; 32],
-    /// Signature over this event's body by the revealed key: proves possession
-    /// of the pre-committed successor.
+    pub next_commitment: Digest,
+    /// Hash of the prior event's canonical body (the node identifier for
+    /// event 1), chaining the log together.
+    pub prior_event_hash: Digest,
+    /// One-time signature over this event's body by the revealed key.
     pub signature: Vec<u8>,
 }
 
@@ -61,14 +61,14 @@ impl KeyEvent {
     pub fn canonical_body(
         index: u32,
         revealed_pk: &[u8],
-        operational_pk: &[u8],
-        next_commitment: &[u8; 32],
-        prior_hash: &[u8; 32],
+        operational_commitment: &Digest,
+        next_commitment: &Digest,
+        prior_hash: &Digest,
     ) -> Vec<u8> {
         let mut buf = Vec::new();
         codec::push_u32(&mut buf, index);
         codec::push_field(&mut buf, revealed_pk);
-        codec::push_field(&mut buf, operational_pk);
+        codec::push_field(&mut buf, operational_commitment);
         codec::push_field(&mut buf, next_commitment);
         codec::push_field(&mut buf, prior_hash);
         buf
@@ -79,24 +79,28 @@ impl KeyEvent {
         Self::canonical_body(
             self.event_index,
             &self.revealed_public_key,
-            &self.operational_public_key,
+            &self.operational_commitment,
             &self.next_commitment,
             &self.prior_event_hash,
         )
     }
 
     /// The hash the next event chains to.
-    pub fn hash(&self) -> [u8; 32] {
-        sha256(&self.body())
+    pub fn hash(&self) -> Digest {
+        h(&self.body())
     }
 }
 
-/// Everything a verifier needs to establish binding, carried in the bundle.
-#[derive(Clone, Debug)]
-pub struct SelfAuthMaterial {
+/// The identity material: everything a verifier needs to establish binding
+/// with nothing in hand, carried in every bundle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SelfAuthBlock {
     pub inception: InceptionRecord,
     pub inception_sig: Vec<u8>,
     pub rotations: Vec<KeyEvent>,
+    /// The current operational key, in full. Checked against the newest
+    /// commitment (or equal to the inception key), never trusted blindly.
+    pub current_public_key: Vec<u8>,
 }
 
 /// Reasons chain validation (or acceptance) can fail.
@@ -114,46 +118,60 @@ pub enum VerifyError {
     CommitmentMismatch,
     /// A rotation event's signature did not verify.
     EventSignature,
-    /// An operational key equals the establishment key it was issued under,
-    /// or the committed successor. Either would let a thief of the operational
-    /// key sign rotation events, which is exactly what the split prevents.
+    /// A key (operational or establishment) appears twice in the log, or an
+    /// operational commitment equals an establishment commitment. Reusing a
+    /// key would let a thief of an old key sign again.
     KeyReuse,
     /// The key log carries more than [`MAX_KEY_EVENTS`] rotation events.
     KeyLogTooLong,
-    /// The current key derived from the chain did not match the one presented.
+    /// The presented operational key does not match the newest commitment.
     CurrentKeyMismatch,
-    /// The BIB signature over the bundle did not verify.
+    /// The BIB signature over the bundle did not verify (wrong key, tampered
+    /// bundle, or a different algorithm suite).
     BibSignature,
-    /// The presented key log is a strict prefix of one this receiver has
-    /// already witnessed for this identifier: a stale (pre-rotation) log, most
-    /// likely a replay by a thief of a superseded operational key.
+    /// The presented key log is older than one this receiver has already
+    /// witnessed for this identifier: a stale (pre-rotation) log, most likely
+    /// a replay by a thief of a superseded operational key.
     StaleKeyLog,
     /// The presented key log conflicts with the one this receiver first saw
-    /// for this identifier: two validly signed events at the same position.
-    /// Proof that an establishment key was used twice, by a thief or by the
-    /// holder. The receiver keeps its first-seen log and records the evidence
-    /// (`verify::Receiver::duplicity`).
+    /// for this identifier. Proof that an establishment key was used twice,
+    /// by a thief or by the holder. The receiver keeps its first-seen log and
+    /// records the evidence (`verify::Receiver::duplicity`).
     Duplicity,
     /// The bundle claims an ipn node number different from the one committed
-    /// in its own inception record. The identity is equivocating about its
-    /// number, detectable already in the window, before any bulletin.
+    /// in its own inception record.
     IpnCommitmentMismatch,
 }
 
-/// Validate a self-auth chain from borrowed parts and return the current
-/// operational public key.
-pub fn validate_chain<S: SignatureScheme>(
+/// The state a valid chain ends in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChainState {
+    /// Number of rotation events.
+    pub len: u32,
+    /// Hash of the newest event, or the node identifier.
+    pub head: Digest,
+    /// Commitment to the current operational key.
+    pub operational_commitment: Digest,
+    /// Commitment to the next establishment key.
+    pub next_commitment: Digest,
+}
+
+/// Walk a chain from the inception record. Checks the identifier, the
+/// inception signature, ordering, chaining, commitments, event signatures
+/// and key uniqueness. Does not look at any operational key beyond the
+/// inception's.
+pub fn walk_chain<S: SignatureScheme>(
     inception: &InceptionRecord,
     inception_sig: &[u8],
     rotations: &[KeyEvent],
     claimed_node_id: &NodeId,
-) -> Result<Vec<u8>, VerifyError> {
+) -> Result<ChainState, VerifyError> {
     // Bound the work before doing any: each event is a signature check.
     if rotations.len() > MAX_KEY_EVENTS {
         return Err(VerifyError::KeyLogTooLong);
     }
     let inception_body = inception.canonical_bytes();
-    let node_id = sha256(&inception_body);
+    let node_id = h(&inception_body);
     if &node_id != claimed_node_id {
         return Err(VerifyError::NodeIdMismatch);
     }
@@ -165,81 +183,106 @@ pub fn validate_chain<S: SignatureScheme>(
     ) {
         return Err(VerifyError::InceptionSignature);
     }
-    // The inception key is the first operational key; it must not also be
-    // the committed successor.
-    if sha256(&inception.first_public_key) == inception.next_commitment {
+
+    // Every key commitment seen so far; none may repeat.
+    let mut seen: Vec<Digest> = Vec::with_capacity(2 + 2 * rotations.len());
+    let first_op = h(&inception.first_public_key);
+    if first_op == inception.next_commitment {
         return Err(VerifyError::KeyReuse);
     }
+    seen.push(first_op);
+    seen.push(inception.next_commitment);
 
-    let mut current_commitment = inception.next_commitment;
-    let mut prior_hash = node_id;
-    let mut current_pk: &[u8] = &inception.first_public_key;
+    let mut state = ChainState {
+        len: 0,
+        head: node_id,
+        operational_commitment: first_op,
+        next_commitment: inception.next_commitment,
+    };
 
     for (i, ev) in rotations.iter().enumerate() {
         let expected_index = (i as u32) + 1;
         if ev.event_index != expected_index {
             return Err(VerifyError::EventOrder);
         }
-        if ev.prior_event_hash != prior_hash {
+        if ev.prior_event_hash != state.head {
             return Err(VerifyError::ChainBroken);
         }
-        // Each rotation is valid only if it reveals the establishment key the
-        // previous event committed to.
-        if sha256(&ev.revealed_public_key) != current_commitment {
+        // Valid only if it reveals the establishment key the previous event
+        // committed to.
+        if h(&ev.revealed_public_key) != state.next_commitment {
             return Err(VerifyError::CommitmentMismatch);
         }
-        if ev.operational_public_key == ev.revealed_public_key
-            || sha256(&ev.operational_public_key) == ev.next_commitment
+        if ev.operational_commitment == ev.next_commitment
+            || seen.contains(&ev.operational_commitment)
+            || seen.contains(&ev.next_commitment)
         {
             return Err(VerifyError::KeyReuse);
         }
 
         let body = ev.body();
-        // Signed by the revealed establishment key: possession of the
-        // pre-committed successor.
-        if !S::verify(&ev.revealed_public_key, ctx::EVENT, &body, &ev.signature) {
+        if !Est::<S>::verify(&ev.revealed_public_key, ctx::EVENT, &body, &ev.signature) {
             return Err(VerifyError::EventSignature);
         }
 
-        current_pk = &ev.operational_public_key;
-        current_commitment = ev.next_commitment;
-        prior_hash = sha256(&body);
+        seen.push(ev.operational_commitment);
+        seen.push(ev.next_commitment);
+        state = ChainState {
+            len: expected_index,
+            head: h(&body),
+            operational_commitment: ev.operational_commitment,
+            next_commitment: ev.next_commitment,
+        };
     }
-
-    Ok(current_pk.to_vec())
+    Ok(state)
 }
 
-/// Validate a [`SelfAuthMaterial`]. Convenience wrapper over
-/// [`validate_chain`].
-pub fn validate_material<S: SignatureScheme>(
-    material: &SelfAuthMaterial,
+/// Validate a chain and the operational key presented with it. Returns the
+/// final chain state.
+pub fn validate_chain<S: SignatureScheme>(
+    inception: &InceptionRecord,
+    inception_sig: &[u8],
+    rotations: &[KeyEvent],
+    current_public_key: &[u8],
     claimed_node_id: &NodeId,
-) -> Result<Vec<u8>, VerifyError> {
+) -> Result<ChainState, VerifyError> {
+    let state = walk_chain::<S>(inception, inception_sig, rotations, claimed_node_id)?;
+    if h(current_public_key) != state.operational_commitment {
+        return Err(VerifyError::CurrentKeyMismatch);
+    }
+    Ok(state)
+}
+
+/// Validate a [`SelfAuthBlock`]. Convenience wrapper over [`validate_chain`].
+pub fn validate_material<S: SignatureScheme>(
+    material: &SelfAuthBlock,
+    claimed_node_id: &NodeId,
+) -> Result<ChainState, VerifyError> {
     validate_chain::<S>(
         &material.inception,
         &material.inception_sig,
         &material.rotations,
+        &material.current_public_key,
         claimed_node_id,
     )
 }
 
 /// Check third-party evidence of duplicity: two distinct rotation events at
 /// the same position of the same log, both signed by the establishment key
-/// they reveal. Each is checked on its own; neither needs the rest of the log,
-/// because both name the same prior event. Valid evidence proves that key was
-/// used twice, so it can justify a revocation by anyone holding it.
+/// they reveal. Valid evidence proves that key was used twice, so it can
+/// justify a revocation by anyone holding it.
 pub fn verify_duplicity<S: SignatureScheme>(a: &KeyEvent, b: &KeyEvent) -> bool {
     a != b
         && a.event_index == b.event_index
         && a.prior_event_hash == b.prior_event_hash
         && a.revealed_public_key == b.revealed_public_key
-        && S::verify(&a.revealed_public_key, ctx::EVENT, &a.body(), &a.signature)
-        && S::verify(&b.revealed_public_key, ctx::EVENT, &b.body(), &b.signature)
+        && Est::<S>::verify(&a.revealed_public_key, ctx::EVENT, &a.body(), &a.signature)
+        && Est::<S>::verify(&b.revealed_public_key, ctx::EVENT, &b.body(), &b.signature)
 }
 
 /// Holder-side identity state: the current operational keypair and the
 /// pre-committed next establishment keypair. Spent establishment keys are
-/// destroyed as soon as they have signed their event.
+/// consumed by their one signature.
 pub struct Identity<S: SignatureScheme> {
     node_id: NodeId,
     inception: InceptionRecord,
@@ -247,35 +290,39 @@ pub struct Identity<S: SignatureScheme> {
     current_public_key: Vec<u8>,
     current_secret: S::SecretKey,
     next_public_key: Vec<u8>,
-    next_secret: S::SecretKey,
+    /// `None` only transiently inside `rotate`.
+    next_secret: Option<<Est<S> as OneTimeScheme>::SecretKey>,
     rotations: Vec<KeyEvent>,
-    prior_event_hash: [u8; 32],
+    head: Digest,
+    /// Commitments to every key this identity has used, to refuse reuse.
+    used: Vec<Digest>,
 }
 
 impl<S: SignatureScheme> Identity<S> {
-    /// Create a fresh identity. `seed0` keys the inception key, which signs the
-    /// inception record and is the first operational key; `seed1` keys the
-    /// pre-committed next establishment key. `metadata` is opaque admin data.
+    /// Create a fresh identity. `seed0` keys the first operational key, which
+    /// signs the inception record and bundles until the first rotation;
+    /// `seed1` keys the first establishment key, committed by hash.
+    /// `metadata` is opaque admin data.
     ///
-    /// The inception key may sign bundles because the record it signed is
-    /// fixed by the identifier itself: stealing it gives impersonation until
-    /// the first rotation, never a fork.
+    /// Keep `seed1` (and every later `next_seed`) offline if you can: the
+    /// next establishment key is what a thief needs to take the identifier.
     ///
     /// # Panics
-    /// If both seeds yield the same key.
+    /// If both seeds yield the same key commitment.
     pub fn incept(seed0: &[u8; 32], seed1: &[u8; 32], metadata: &[u8]) -> Self {
         let (pk0, sk0) = S::keygen(seed0);
-        let (pk1, sk1) = S::keygen(seed1);
-        assert_ne!(pk0, pk1, "inception key and successor must differ");
-        let next_commitment = sha256(&pk1);
+        let (pk1, sk1) = Est::<S>::keygen(seed1);
+        let c0 = h(&pk0);
+        let c1 = h(&pk1);
+        assert_ne!(c0, c1, "operational and establishment keys must differ");
 
         let inception = InceptionRecord {
             first_public_key: pk0.clone(),
-            next_commitment,
+            next_commitment: c1,
             metadata: metadata.to_vec(),
         };
         let body = inception.canonical_bytes();
-        let node_id = sha256(&body);
+        let node_id = h(&body);
         let inception_sig = S::sign(&sk0, ctx::INCEPTION, &body);
 
         Identity {
@@ -285,9 +332,10 @@ impl<S: SignatureScheme> Identity<S> {
             current_public_key: pk0,
             current_secret: sk0,
             next_public_key: pk1,
-            next_secret: sk1,
+            next_secret: Some(sk1),
             rotations: Vec::new(),
-            prior_event_hash: node_id,
+            head: node_id,
+            used: vec![c0, c1],
         }
     }
 
@@ -295,8 +343,7 @@ impl<S: SignatureScheme> Identity<S> {
     /// number inside the inception record. The identifier then pins the
     /// number: the identity cannot later claim a different one, and two
     /// identities claiming the same number are distinguishable on contact,
-    /// before any bulletin. Entitlement to the number remains the
-    /// collective's assertion, exactly as without the commitment.
+    /// before any bulletin.
     pub fn incept_with_ipn(seed0: &[u8; 32], seed1: &[u8; 32], ipn: u64) -> Self {
         Self::incept(seed0, seed1, &InceptionRecord::metadata_for_ipn(ipn))
     }
@@ -316,17 +363,16 @@ impl<S: SignatureScheme> Identity<S> {
         self.rotations.len()
     }
 
-    /// The self-auth material to attach to outgoing bundles.
-    pub fn material(&self) -> SelfAuthMaterial {
-        SelfAuthMaterial {
+    /// The identity material to attach to bundles.
+    pub fn material(&self) -> SelfAuthBlock {
+        SelfAuthBlock {
             inception: self.inception.clone(),
             inception_sig: self.inception_sig.clone(),
             rotations: self.rotations.clone(),
+            current_public_key: self.current_public_key.clone(),
         }
     }
 
-    /// Borrowing views, so a sender can build a block without the throwaway
-    /// [`SelfAuthMaterial`] allocation.
     pub fn inception(&self) -> &InceptionRecord {
         &self.inception
     }
@@ -343,14 +389,14 @@ impl<S: SignatureScheme> Identity<S> {
     }
 
     /// Rotate: reveal the pre-committed establishment key, use it to sign one
-    /// event designating a fresh operational key (from `operational_seed`)
-    /// and committing to a fresh successor (from `next_seed`), then destroy
-    /// it, along with the old operational key.
+    /// event committing to a fresh operational key (from `operational_seed`)
+    /// and a fresh successor (from `next_seed`). The establishment key is
+    /// consumed by that signature and the old operational key destroyed.
     ///
     /// # Panics
-    /// If the new operational key equals the revealed key or the new
-    /// successor, or if the log already holds [`MAX_KEY_EVENTS`] events
-    /// (receivers would refuse it; re-incept instead).
+    /// If either new key repeats any key this identity has used, or if the log
+    /// already holds [`MAX_KEY_EVENTS`] events (receivers would refuse it;
+    /// re-incept instead).
     pub fn rotate(&mut self, operational_seed: &[u8; 32], next_seed: &[u8; 32]) -> KeyEvent {
         assert!(
             self.rotations.len() < MAX_KEY_EVENTS,
@@ -358,46 +404,49 @@ impl<S: SignatureScheme> Identity<S> {
             MAX_KEY_EVENTS
         );
         let (op_pk, op_sk) = S::keygen(operational_seed);
-        let (new_next_pk, new_next_sk) = S::keygen(next_seed);
-        let revealed_pk = self.next_public_key.clone();
+        let (new_next_pk, new_next_sk) = Est::<S>::keygen(next_seed);
+        let op_commitment = h(&op_pk);
+        let next_commitment = h(&new_next_pk);
         assert!(
-            op_pk != revealed_pk && op_pk != new_next_pk,
-            "operational key must differ from establishment keys"
+            op_commitment != next_commitment
+                && !self.used.contains(&op_commitment)
+                && !self.used.contains(&next_commitment),
+            "rotation reuses a key: every seed must be fresh"
         );
-        let next_commitment = sha256(&new_next_pk);
+        let revealed_pk = core::mem::replace(&mut self.next_public_key, new_next_pk);
         let event_index = (self.rotations.len() as u32) + 1;
 
         let body = KeyEvent::canonical_body(
             event_index,
             &revealed_pk,
-            &op_pk,
+            &op_commitment,
             &next_commitment,
-            &self.prior_event_hash,
+            &self.head,
         );
         // Signed by the newly revealed establishment key: only the party
-        // holding the pre-committed successor can rotate.
-        let signature = S::sign(&self.next_secret, ctx::EVENT, &body);
+        // holding the pre-committed successor can rotate. The key is consumed.
+        let spent = self
+            .next_secret
+            .replace(new_next_sk)
+            .expect("establishment key present");
+        let signature = Est::<S>::sign_once(spent, ctx::EVENT, &body);
 
         let event = KeyEvent {
             event_index,
             revealed_public_key: revealed_pk,
-            operational_public_key: op_pk.clone(),
+            operational_commitment: op_commitment,
             next_commitment,
-            prior_event_hash: self.prior_event_hash,
+            prior_event_hash: self.head,
             signature,
         };
 
-        // The establishment key has signed its one event: destroy it, so no
-        // later theft can sign an alternative to it. The old operational key
-        // goes too.
-        let mut spent = core::mem::replace(&mut self.next_secret, new_next_sk);
-        S::destroy(&mut spent);
         let mut old_op = core::mem::replace(&mut self.current_secret, op_sk);
         S::destroy(&mut old_op);
 
-        self.prior_event_hash = sha256(&body);
+        self.head = h(&body);
         self.current_public_key = op_pk;
-        self.next_public_key = new_next_pk;
+        self.used.push(op_commitment);
+        self.used.push(next_commitment);
         self.rotations.push(event.clone());
 
         event
@@ -406,9 +455,8 @@ impl<S: SignatureScheme> Identity<S> {
 
 impl<S: SignatureScheme> Drop for Identity<S> {
     fn drop(&mut self) {
-        // Best-effort: wipe both held secrets. Backends with self-zeroizing
-        // keys also cover intermediate copies.
+        // Best-effort: wipe the operational secret. LM-OTS secrets wipe
+        // themselves on drop.
         S::destroy(&mut self.current_secret);
-        S::destroy(&mut self.next_secret);
     }
 }

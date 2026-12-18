@@ -28,7 +28,7 @@ fn roundtrip_preserves_binding_zero_rotations() {
     let q = Node::new(1, SourceName::SelfCertifying);
     let bundle = q.send(b"payload");
     let rebuilt = roundtrip(&bundle);
-    assert_eq!(verify_binding::<Sig>(&rebuilt).unwrap(), q.id());
+    assert_eq!(verify_binding::<Sig>(&rebuilt).unwrap().0, q.id());
 }
 
 #[test]
@@ -45,7 +45,7 @@ fn roundtrip_preserves_binding_after_rotations() {
         rebuilt.self_auth.current_public_key,
         bundle.self_auth.current_public_key
     );
-    assert_eq!(verify_binding::<Sig>(&rebuilt).unwrap(), q.id());
+    assert_eq!(verify_binding::<Sig>(&rebuilt).unwrap().0, q.id());
 }
 
 #[test]
@@ -162,7 +162,7 @@ fn bcb_roundtrips_and_still_decrypts() {
     };
 
     // Integrity still checks, and the destination still decrypts.
-    assert_eq!(verify_binding::<Sig>(&rebuilt).unwrap(), sender_node.id());
+    assert_eq!(verify_binding::<Sig>(&rebuilt).unwrap().0, sender_node.id());
     let mut dest_rx = receiver_with_kem("mars-a", authority.root_public_key(), dest.kem_secret);
     dest_rx.accept::<Sig>(&rebuilt).unwrap();
     assert_eq!(dest_rx.history(&sender_node.id())[0], b"secret");
@@ -245,15 +245,12 @@ fn random_valid_blocks_roundtrip_exactly() {
     // the wire form carries, for randomly shaped blocks.
     let mut rng = Prng(0xABCD_1234);
     for _ in 0..500 {
-        let mut node = Node::new((rng.byte() % 200) + 1, SourceName::SelfCertifying);
-        let rots = (rng.next() % 4) as usize;
-        for _ in 0..rots {
-            // Operational seeds are never all-equal bytes, so they cannot
-            // collide with the all-equal establishment seeds.
-            let mut op = [rng.byte(); 32];
-            op[0] = 0xFE;
-            op[1] = 0xEF;
-            node.identity.rotate(&op, &[rng.byte(); 32]);
+        let seed = (rng.byte() % 200) + 1;
+        let mut node = Node::new(seed, SourceName::SelfCertifying);
+        let rots = (rng.next() % 4) as u8;
+        for i in 0..rots {
+            let (op, next) = rot_seeds(seed, i);
+            node.identity.rotate(&op, &next);
         }
         let block = node.send(b"x").self_auth;
         let (suite, decoded) = decode_self_auth(&encode_self_auth(&block, SUITE_MOCK)).unwrap();
@@ -314,7 +311,7 @@ mod carriage {
                 dec.protected_bytes(SUITE_MOCK),
                 bundle.protected_bytes(SUITE_MOCK)
             );
-            assert_eq!(verify_binding::<MockSig>(&dec).unwrap(), bundle.source_id);
+            assert_eq!(verify_binding::<MockSig>(&dec).unwrap().0, bundle.source_id);
             assert_eq!(encode_bundle(&dec, SUITE_MOCK), enc, "canonical");
         }
     }
@@ -322,7 +319,7 @@ mod carriage {
     #[test]
     fn bulletins_roundtrip_and_still_verify() {
         let mut auth = Authority::<MockSig>::new("lab", &[1u8; 32]);
-        let id = [7u8; 32];
+        let id = [7u8; 48];
         let all = [
             auth.announce_member(&id, Some(42), b"kem"),
             auth.announce_member(&id, None, b"kem"),
@@ -357,7 +354,7 @@ mod carriage {
         assert_eq!(decode_bundle(&long).unwrap_err(), WireError::Malformed);
 
         let mut auth = Authority::<MockSig>::new("lab", &[1u8; 32]);
-        let b = encode_bulletin(&auth.announce_member(&[7u8; 32], None, b"kem"));
+        let b = encode_bulletin(&auth.announce_member(&[7u8; 48], None, b"kem"));
         assert!(decode_bulletin(&b[..b.len() - 1]).is_err());
         let mut long = b.clone();
         long.push(0);
@@ -370,7 +367,7 @@ mod carriage {
         let enc = encode_bundle(&bundle, SUITE_MOCK);
         assert!(decode_bulletin(&enc).is_err());
         let mut auth = Authority::<MockSig>::new("lab", &[1u8; 32]);
-        let b = encode_bulletin(&auth.announce_member(&[7u8; 32], None, b"kem"));
+        let b = encode_bulletin(&auth.announce_member(&[7u8; 48], None, b"kem"));
         assert!(decode_bundle(&b).is_err());
         assert_eq!(adu_kind(b"not cbor at all"), None);
         assert_eq!(adu_kind(&[]), None);
@@ -385,7 +382,7 @@ mod carriage {
         // [9-array, 1, suite...]: the suite is the third byte.
         assert_eq!(enc[2], SUITE_MOCK as u8);
         let mut forged = enc.clone();
-        forged[2] = SUITE_ML_DSA_65_SHA256 as u8;
+        forged[2] = SUITE_ML_DSA_87_LMOTS_SHA384 as u8;
         assert_eq!(decode_bundle(&forged).unwrap_err(), WireError::Malformed);
     }
 }

@@ -9,13 +9,15 @@
 //! [ version, alg_suite,
 //!   [ first_public_key, next_commitment, metadata ],
 //!   inception_sig,
-//!   [ [ event_index, revealed_public_key, operational_public_key,
+//!   current_public_key,            (empty at zero rotations: it is the
+//!                                   first public key)
+//!   [ [ event_index, revealed_public_key, operational_commitment,
 //!       next_commitment, prior_event_hash, signature ] ... ] ]
 //! ```
 //!
-//! Version 3 dropped the BCB nonce (every bundle has a one-time key, so the
-//! nonce is fixed). Version 2 (crate 0.9) added `operational_public_key`;
-//! earlier versions are refused.
+//! Version 3 (crate 0.10): SHA-384 digests (48 bytes), LM-OTS establishment
+//! keys, operational keys committed by hash in events and the current one
+//! carried in full, no BCB nonce. Earlier versions are refused.
 //!
 //! # Carriage as a payload
 //!
@@ -41,6 +43,7 @@
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::bulletin::{Bulletin, BulletinBody, RevocationReason};
+use crate::hash::Digest;
 use crate::identity::InceptionRecord;
 use crate::keylog::KeyEvent;
 use crate::naming::SourceName;
@@ -54,7 +57,10 @@ pub const ADU_BUNDLE: u64 = 1;
 /// Carriage tag: a bulletin ([`encode_bulletin`]).
 pub const ADU_BULLETIN: u64 = 2;
 
-pub use crate::crypto::suite::{ML_DSA_65_SHA256 as SUITE_ML_DSA_65_SHA256, MOCK as SUITE_MOCK};
+pub use crate::crypto::suite::{
+    ML_DSA_65_LMOTS_SHA384 as SUITE_ML_DSA_65_LMOTS_SHA384,
+    ML_DSA_87_LMOTS_SHA384 as SUITE_ML_DSA_87_LMOTS_SHA384, MOCK as SUITE_MOCK,
+};
 
 /// Decoding failures. Deliberately coarse: a decoder that explains exactly what
 /// it disliked is a parsing oracle.
@@ -109,7 +115,7 @@ fn put_array(buf: &mut Vec<u8>, len: u64) {
 /// Encode a self-auth block as the security-context parameter bytes.
 pub fn encode_self_auth(block: &SelfAuthBlock, alg_suite: u64) -> Vec<u8> {
     let mut buf = Vec::new();
-    put_array(&mut buf, 5);
+    put_array(&mut buf, 6);
     put_uint(&mut buf, WIRE_VERSION);
     put_uint(&mut buf, alg_suite);
 
@@ -119,13 +125,19 @@ pub fn encode_self_auth(block: &SelfAuthBlock, alg_suite: u64) -> Vec<u8> {
     put_bstr(&mut buf, &block.inception.metadata);
 
     put_bstr(&mut buf, &block.inception_sig);
+    // With no rotations the current key is the inception key: carried once.
+    if block.rotations.is_empty() && block.current_public_key == block.inception.first_public_key {
+        put_bstr(&mut buf, &[]);
+    } else {
+        put_bstr(&mut buf, &block.current_public_key);
+    }
 
     put_array(&mut buf, block.rotations.len() as u64);
     for ev in &block.rotations {
         put_array(&mut buf, 6);
         put_uint(&mut buf, ev.event_index as u64);
         put_bstr(&mut buf, &ev.revealed_public_key);
-        put_bstr(&mut buf, &ev.operational_public_key);
+        put_bstr(&mut buf, &ev.operational_commitment);
         put_bstr(&mut buf, &ev.next_commitment);
         put_bstr(&mut buf, &ev.prior_event_hash);
         put_bstr(&mut buf, &ev.signature);
@@ -300,7 +312,7 @@ impl<'a> Cur<'a> {
         Ok(self.take(len as usize)?.to_vec())
     }
 
-    fn bstr32(&mut self) -> Result<[u8; 32], WireError> {
+    fn digest(&mut self) -> Result<Digest, WireError> {
         let v = self.bstr()?;
         v.try_into().map_err(|_| WireError::Malformed)
     }
@@ -329,12 +341,11 @@ impl<'a> Cur<'a> {
     }
 }
 
-/// Decode a self-auth block. Returns the algorithm suite and the block, with
-/// the current public key reconstructed from the log.
+/// Decode a self-auth block. Returns the algorithm suite and the block.
 pub fn decode_self_auth(bytes: &[u8]) -> Result<(u64, SelfAuthBlock), WireError> {
     let mut c = Cur { d: bytes, p: 0 };
 
-    if c.array()? != 5 {
+    if c.array()? != 6 {
         return Err(WireError::Malformed);
     }
     if c.uint()? != WIRE_VERSION {
@@ -346,10 +357,11 @@ pub fn decode_self_auth(bytes: &[u8]) -> Result<(u64, SelfAuthBlock), WireError>
         return Err(WireError::Malformed);
     }
     let first_public_key = c.bstr()?;
-    let next_commitment = c.bstr32()?;
+    let next_commitment = c.digest()?;
     let metadata = c.bstr()?;
 
     let inception_sig = c.bstr()?;
+    let current_public_key = c.bstr()?;
 
     // The declared count comes from the attacker: refuse it before reserving
     // memory for it. Validation refuses longer logs anyway.
@@ -369,20 +381,23 @@ pub fn decode_self_auth(bytes: &[u8]) -> Result<(u64, SelfAuthBlock), WireError>
         rotations.push(KeyEvent {
             event_index: event_index as u32,
             revealed_public_key: c.bstr()?,
-            operational_public_key: c.bstr()?,
-            next_commitment: c.bstr32()?,
-            prior_event_hash: c.bstr32()?,
+            operational_commitment: c.digest()?,
+            next_commitment: c.digest()?,
+            prior_event_hash: c.digest()?,
             signature: c.bstr()?,
         });
     }
     c.done()?;
 
-    // The current key is derivable: the last operational key, or the
-    // inception key at zero rotations.
-    let current_public_key = rotations
-        .last()
-        .map(|ev| ev.operational_public_key.clone())
-        .unwrap_or_else(|| first_public_key.clone());
+    // An empty current key means "the inception key", and is the only
+    // encoding of it at zero rotations (one wire form per block).
+    let current_public_key = match (rotations.is_empty(), current_public_key.is_empty()) {
+        (true, true) => first_public_key.clone(),
+        (true, false) if current_public_key == first_public_key => {
+            return Err(WireError::Malformed)
+        }
+        _ => current_public_key,
+    };
 
     Ok((
         alg_suite,
@@ -436,7 +451,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
         return Err(WireError::Malformed);
     }
     let alg_suite = c.uint()?;
-    let source_id = c.bstr32()?;
+    let source_id = c.digest()?;
     let name = match (c.uint()?, c.uint()?) {
         (0, 0) => SourceName::SelfCertifying,
         (1, n) => SourceName::Ipn(n),
@@ -478,7 +493,7 @@ pub fn decode_bulletin(bytes: &[u8]) -> Result<Bulletin, WireError> {
     let n = c.array()?;
     let body = match (n, c.uint()?) {
         (6, 1) => {
-            let node_id = c.bstr32()?;
+            let node_id = c.digest()?;
             let ipn = match (c.uint()?, c.uint()?) {
                 (0, 0) => None,
                 (1, n) => Some(n),
@@ -496,7 +511,7 @@ pub fn decode_bulletin(bytes: &[u8]) -> Result<Bulletin, WireError> {
             peer_root_key: c.bstr()?,
         },
         (4, 3) => BulletinBody::Revocation {
-            node_id: c.bstr32()?,
+            node_id: c.digest()?,
             reason: RevocationReason::from_tag(c.uint()?).ok_or(WireError::Malformed)?,
             effective_at: c.uint()?,
         },
@@ -586,5 +601,33 @@ mod tests {
         let mut enc = encode_bcb(&bcb);
         enc.push(0);
         assert_eq!(decode_bcb(&enc), Err(WireError::Malformed));
+    }
+    #[test]
+    fn zero_rotation_current_key_has_one_encoding() {
+        let block = SelfAuthBlock {
+            inception: InceptionRecord {
+                first_public_key: vec![1, 2, 3],
+                next_commitment: [0u8; crate::hash::DIGEST_LEN],
+                metadata: vec![],
+            },
+            inception_sig: vec![4],
+            rotations: vec![],
+            current_public_key: vec![1, 2, 3],
+        };
+        let enc = encode_self_auth(&block, 0);
+        assert_eq!(decode_self_auth(&enc).unwrap().1, block);
+        // The redundant explicit form is refused.
+        let mut long = Vec::new();
+        put_array(&mut long, 6);
+        put_uint(&mut long, WIRE_VERSION);
+        put_uint(&mut long, 0);
+        put_array(&mut long, 3);
+        put_bstr(&mut long, &[1, 2, 3]);
+        put_bstr(&mut long, &[0u8; crate::hash::DIGEST_LEN]);
+        put_bstr(&mut long, &[]);
+        put_bstr(&mut long, &[4]);
+        put_bstr(&mut long, &[1, 2, 3]);
+        put_array(&mut long, 0);
+        assert_eq!(decode_self_auth(&long), Err(WireError::Malformed));
     }
 }

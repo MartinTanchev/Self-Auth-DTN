@@ -222,7 +222,7 @@ fn confidentiality_requires_the_destination_key() {
 
     // Authentication in the clear, however, works right now.
     let plain = sender_node.send(b"hello");
-    assert_eq!(verify_binding::<Sig>(&plain).unwrap(), sender_node.id());
+    assert_eq!(verify_binding::<Sig>(&plain).unwrap().0, sender_node.id());
 
     // The destination's membership bulletin arrives, carrying its KEM key.
     sender_trust
@@ -280,7 +280,7 @@ fn confidential_bundle_integrity_is_publicly_checkable() {
         .unwrap();
 
     // An intermediate router, holding no keys at all, can still verify binding.
-    assert_eq!(verify_binding::<Sig>(&sealed).unwrap(), sender_node.id());
+    assert_eq!(verify_binding::<Sig>(&sealed).unwrap().0, sender_node.id());
 
     // And it detects tampering with the sealed payload.
     if let Payload::Confidential(bcb) = &mut sealed.payload {

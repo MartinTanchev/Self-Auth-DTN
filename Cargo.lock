@@ -233,6 +233,7 @@ dependencies = [
  "rand_chacha",
  "rand_core",
  "self-auth-dtn",
+ "sha2",
 ]
 
 [[package]]

@@ -58,19 +58,21 @@ impl KemScheme for MockKem {
         // The "ciphertext" is just the ephemeral randomness.
         let mut ct = [0u8; 32];
         rng.fill_bytes(&mut ct);
-        let mut buf = encap_key.to_vec();
-        buf.extend_from_slice(&ct);
-        Some((ct.to_vec(), crate::sha256::sha256(&buf)))
+        let ss = crate::hash::h_parts(&[encap_key, &ct]);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&ss[..32]);
+        Some((ct.to_vec(), out))
     }
 
     fn decapsulate(decap_key: &Self::DecapKey, ciphertext: &[u8]) -> Option<[u8; 32]> {
-        let mut buf = decap_key.to_vec();
-        buf.extend_from_slice(ciphertext);
-        Some(crate::sha256::sha256(&buf))
+        let ss = crate::hash::h_parts(&[decap_key, ciphertext]);
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&ss[..32]);
+        Some(out)
     }
 
     fn destroy(secret: &mut Self::DecapKey) {
-        crate::mac::wipe(secret);
+        crate::wipe::wipe(secret);
     }
 }
 

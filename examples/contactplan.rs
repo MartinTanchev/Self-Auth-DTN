@@ -730,7 +730,7 @@ fn run(plan: &Plan) {
                 .send_plain(b"survey-frame");
             let bound =
                 verify_binding::<Sig>(&bundle).expect("binding must verify from the bundle alone");
-            assert_eq!(bound, ids[job.src]);
+            assert_eq!(bound.0, ids[job.src]);
             let verdict = real_rx[rx].accept_at::<Sig>(&bundle, t).expect("accept");
             assert!(verdict.binding_verified);
             o_sa.transmissions = 1;

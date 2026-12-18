@@ -1290,7 +1290,9 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             let s = jobs[idx].src;
             let bundle = Sender::new(&identities[s], name_of(s)).send_plain(b"block");
             assert_eq!(
-                verify_binding::<Sig>(&bundle).expect("binding verifies from the bundle alone"),
+                verify_binding::<Sig>(&bundle)
+                    .expect("binding verifies from the bundle alone")
+                    .0,
                 ids[s]
             );
             let verdict = rx.accept_at::<Sig>(&bundle, t as u64).expect("accept");

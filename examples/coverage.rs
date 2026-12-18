@@ -205,7 +205,7 @@ fn main() {
                     let bundle = Sender::new(&nodes[tx].identity, SourceName::SelfCertifying)
                         .send_plain(b"survey-frame");
                     let bound = verify_binding::<Sig>(&bundle).expect("binding must verify");
-                    assert_eq!(bound, node_ids[tx]);
+                    assert_eq!(bound.0, node_ids[tx]);
                     encounters += 1;
                     bindings_verified += 1;
 

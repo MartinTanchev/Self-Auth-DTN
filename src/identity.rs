@@ -1,23 +1,25 @@
-//! Inception record and identifier derivation: `id = H(inception_record)`.
-//! The record fixes the first key and pre-commits the successor, so the live
-//! key can rotate without the identifier moving.
+//! Inception record and identifier derivation: `id = H(inception_record)`
+//! with `H` = SHA-384. The record fixes the first operational key and
+//! pre-commits the first establishment key, so keys can rotate without the
+//! identifier moving.
 
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
 use crate::codec;
-use crate::sha256::sha256;
+use crate::hash::{h, Digest};
 
-/// A 32-byte node identifier: `H(inception_record)`.
-pub type NodeId = [u8; 32];
+/// A node identifier: `H(inception_record)`, 48 bytes.
+pub type NodeId = Digest;
 
 /// The one-time record that fixes a node's first key and pre-commits its
 /// successor. Entirely public: it travels with the bundle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InceptionRecord {
-    /// The node's first operational public key.
+    /// The node's first operational public key. It signs this record and
+    /// bundles until the first rotation.
     pub first_public_key: Vec<u8>,
-    /// Commitment to the successor key: `H(second_public_key)`.
-    pub next_commitment: [u8; 32],
+    /// Commitment to the first establishment key: `H(establishment_pk)`.
+    pub next_commitment: Digest,
     /// Opaque administrative metadata (for example a collective hint). It is
     /// covered by the identifier hash but carries no trust by itself.
     pub metadata: Vec<u8>,
@@ -61,7 +63,7 @@ impl InceptionRecord {
 
     /// The node identifier this record commits to.
     pub fn node_id(&self) -> NodeId {
-        sha256(&self.canonical_bytes())
+        h(&self.canonical_bytes())
     }
 }
 
@@ -78,7 +80,7 @@ mod tests {
     fn identifier_is_deterministic() {
         let rec = InceptionRecord {
             first_public_key: vec![1, 2, 3, 4],
-            next_commitment: [9u8; 32],
+            next_commitment: [9u8; 48],
             metadata: b"collective:mars-a".to_vec(),
         };
         assert_eq!(rec.node_id(), rec.node_id());
@@ -88,7 +90,7 @@ mod tests {
     fn identifier_changes_with_key() {
         let base = InceptionRecord {
             first_public_key: vec![1, 2, 3, 4],
-            next_commitment: [9u8; 32],
+            next_commitment: [9u8; 48],
             metadata: Vec::new(),
         };
         let mut other = base.clone();

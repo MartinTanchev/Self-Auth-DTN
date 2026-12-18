@@ -41,6 +41,17 @@ impl Node {
     }
 }
 
+/// Fresh, never-repeating rotation seeds for `node_seed`'s `i`-th rotation.
+pub fn rot_seeds(node_seed: u8, i: u8) -> ([u8; 32], [u8; 32]) {
+    let mut op = [0xA5u8; 32];
+    op[0] = node_seed;
+    op[1] = i;
+    let mut next = [0x5Au8; 32];
+    next[0] = node_seed;
+    next[1] = i;
+    (op, next)
+}
+
 /// Build a receiver whose only a priori trust is its own collective's root key.
 pub fn receiver_for(collective: &str, root_key: &[u8]) -> Receiver<Kem> {
     let trust = TrustStore::new(collective, root_key);

@@ -53,7 +53,7 @@ fn key_log_at_the_cap_validates_and_longer_is_refused() {
     }
     let full = q.send(b"at-cap");
     assert_eq!(full.self_auth.rotations.len(), MAX_KEY_EVENTS);
-    assert_eq!(verify_binding::<Sig>(&full).unwrap(), q.id());
+    assert_eq!(verify_binding::<Sig>(&full).unwrap().0, q.id());
 
     // A log one event longer (here: a duplicated last event, which never gets
     // as far as its own checks) is refused on length alone.

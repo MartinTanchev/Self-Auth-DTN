@@ -8,23 +8,28 @@
 //! and take the identifier over, since the receiver only compared log lengths.
 //!
 //! Since 0.9 an establishment key signs exactly one event and is destroyed;
-//! bundles are signed by a separate operational key. Receivers keep the key
-//! log they first saw and refuse conflicting ones, recording the two events
-//! as evidence. These tests pin all of that.
+//! bundles are signed by a separate operational key. Since 0.10 establishment
+//! keys are one-time signature keys (LM-OTS on the real suite) and events
+//! commit to operational keys by hash. Receivers keep the key log they first
+//! saw and refuse conflicting ones, recording the evidence. These tests pin
+//! all of that.
 
 mod common;
 use common::*;
 
 use self_auth_dtn::crypto::ctx;
+use self_auth_dtn::hash::h;
 use self_auth_dtn::prelude::*;
-use self_auth_dtn::sha256::sha256;
+
+type Ots = <Sig as SignatureScheme>::Establishment;
+type SigSecret = <Sig as SignatureScheme>::SecretKey;
 
 /// A bundle from an arbitrary key log, signed by `signer`.
 fn bundle_with_log(
     holder: &Identity<Sig>,
     rotations: Vec<KeyEvent>,
     current_pk: Vec<u8>,
-    signer: &<Sig as SignatureScheme>::SecretKey,
+    signer: &SigSecret,
     payload: &[u8],
 ) -> Bundle {
     let mut b = Bundle {
@@ -45,30 +50,53 @@ fn bundle_with_log(
     b
 }
 
-/// A rotation event revealing `revealed`, signed by `key`.
+/// A rotation event revealing the one-time key from `est_seed` and signed by
+/// it, committing to `op_pk` and to `next_est_pk`.
 fn event(
     index: u32,
-    revealed: &[u8],
-    key: &<Sig as SignatureScheme>::SecretKey,
-    operational: &[u8],
-    next_pk: &[u8],
-    prior: [u8; 32],
+    est_seed: &[u8; 32],
+    op_pk: &[u8],
+    next_est_pk: &[u8],
+    prior: Digest,
 ) -> KeyEvent {
-    let next_commitment = sha256(next_pk);
-    let body = KeyEvent::canonical_body(index, revealed, operational, &next_commitment, &prior);
+    let (revealed, sk) = Ots::keygen(est_seed);
+    let (op_c, next_c) = (h(op_pk), h(next_est_pk));
+    let body = KeyEvent::canonical_body(index, &revealed, &op_c, &next_c, &prior);
     KeyEvent {
         event_index: index,
-        revealed_public_key: revealed.to_vec(),
-        operational_public_key: operational.to_vec(),
-        next_commitment,
+        revealed_public_key: revealed,
+        operational_commitment: op_c,
+        next_commitment: next_c,
         prior_event_hash: prior,
-        signature: Sig::sign(key, ctx::EVENT, &body),
+        signature: Ots::sign_once(sk, ctx::EVENT, &body),
     }
 }
 
-// Node::new(1, ..): inception key k0 = [1; 32], committed successor k1 = [101; 32].
-// rotate(&[142..], &[42..]): reveals k1, operational o1 = [142; 32], commits k2 = [42; 32].
-// rotate(&[143..], &[43..]): reveals k2, operational o2 = [143; 32], commits k3 = [43; 32].
+/// An event "signed" by an operational (many-time) key: the shape of the
+/// pre-0.9 takeover, where a thief of a bundle-signing key signs events.
+fn event_signed_by_op(
+    index: u32,
+    revealed: &[u8],
+    op_sk: &SigSecret,
+    op_pk: &[u8],
+    next_est_pk: &[u8],
+    prior: Digest,
+) -> KeyEvent {
+    let (op_c, next_c) = (h(op_pk), h(next_est_pk));
+    let body = KeyEvent::canonical_body(index, revealed, &op_c, &next_c, &prior);
+    KeyEvent {
+        event_index: index,
+        revealed_public_key: revealed.to_vec(),
+        operational_commitment: op_c,
+        next_commitment: next_c,
+        prior_event_hash: prior,
+        signature: Sig::sign(op_sk, ctx::EVENT, &body),
+    }
+}
+
+// Node::new(1, ..): operational k0 from [1; 32], establishment e1 from [101; 32].
+// rotate(&[142..], &[42..]): reveals e1, operational o1 from [142; 32], commits e2 from [42; 32].
+// rotate(&[143..], &[43..]): reveals e2, operational o2 from [143; 32], commits e3 from [43; 32].
 
 #[test]
 fn stolen_operational_key_cannot_fork() {
@@ -76,17 +104,17 @@ fn stolen_operational_key_cannot_fork() {
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let id = q.id();
 
-    // The thief holds the operational key o1 only. The establishment key k1
-    // that signed event 1 has been destroyed by the holder.
+    // The thief holds the operational key o1 only. The establishment key e1
+    // that signed event 1 has been consumed by the holder.
     let (o1, o1_sk) = Sig::keygen(&[142u8; 32]);
     assert_eq!(o1, q.identity.current_public_key());
     let (pka, _) = Sig::keygen(&[66u8; 32]);
-    let (pkb, _) = Sig::keygen(&[67u8; 32]);
+    let (pkb, _) = Ots::keygen(&[67u8; 32]);
 
-    // Re-signing event 1 with o1 fails: event 1 must be signed by the key it
-    // reveals, and that key must be k1.
-    let (pk1, _) = Sig::keygen(&[101u8; 32]);
-    let fake = event(1, &pk1, &o1_sk, &pka, &pkb, id);
+    // Re-signing event 1 with o1 fails: event 1 must carry a one-time
+    // signature by the key it reveals, and that key must be e1.
+    let (e1, _) = Ots::keygen(&[101u8; 32]);
+    let fake = event_signed_by_op(1, &e1, &o1_sk, &pka, &pkb, id);
     let b = bundle_with_log(&q.identity, vec![fake], pka.clone(), &o1_sk, b"thief");
     assert_eq!(
         verify_binding::<Sig>(&b).unwrap_err(),
@@ -94,7 +122,7 @@ fn stolen_operational_key_cannot_fork() {
     );
 
     // Revealing o1 itself fails the commitment.
-    let fake = event(1, &o1, &o1_sk, &pka, &pkb, id);
+    let fake = event_signed_by_op(1, &o1, &o1_sk, &pka, &pkb, id);
     let b = bundle_with_log(&q.identity, vec![fake], pka, &o1_sk, b"thief");
     assert_eq!(
         verify_binding::<Sig>(&b).unwrap_err(),
@@ -112,7 +140,7 @@ fn stolen_operational_key_is_cut_off_by_the_next_rotation() {
     // The thief signs with stolen o1 and the current log: valid until the
     // next rotation reaches this receiver. That window is the design's bound.
     let thief = q.send(b"thief-with-o1");
-    assert!(rx.accept::<Sig>(&thief).unwrap().binding_verified);
+    assert!(rx.accept::<Sig>(&thief).is_ok());
 
     q.identity.rotate(&[143u8; 32], &[43u8; 32]);
     assert!(rx.accept::<Sig>(&q.send(b"honest")).is_ok());
@@ -124,25 +152,47 @@ fn stolen_operational_key_is_cut_off_by_the_next_rotation() {
 }
 
 #[test]
+fn current_key_must_match_the_newest_commitment() {
+    let mut q = Node::new(1, SourceName::SelfCertifying);
+    q.identity.rotate(&[142u8; 32], &[42u8; 32]);
+    // A key the log never committed to, even if it signs the BIB.
+    let (other, other_sk) = Sig::keygen(&[200u8; 32]);
+    let b = bundle_with_log(
+        &q.identity,
+        q.identity.rotations().to_vec(),
+        other,
+        &other_sk,
+        b"x",
+    );
+    assert_eq!(
+        verify_binding::<Sig>(&b).unwrap_err(),
+        VerifyError::CurrentKeyMismatch
+    );
+}
+
+#[test]
 fn stolen_next_key_forks_and_first_seen_detects_it() {
     // The inherent case of pre-rotation: the thief steals the committed next
-    // establishment key k2 before the holder uses it. The thief can then
+    // establishment key e2 before the holder uses it. The thief can then
     // rotate the identifier. First-seen receivers detect the fork and keep
     // proof; which branch a receiver keeps is whichever reached it first.
     let mut q = Node::new(1, SourceName::SelfCertifying);
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let id = q.id();
-    let ev1_hash = q.identity.rotations()[0].hash();
+    let ev1 = q.identity.rotations()[0].clone();
 
-    let (pk2, k2) = Sig::keygen(&[42u8; 32]); // stolen
     let (pka, ka) = Sig::keygen(&[66u8; 32]);
-    let (pkb, _) = Sig::keygen(&[67u8; 32]);
-    let fork = event(2, &pk2, &k2, &pka, &pkb, ev1_hash);
-    let mut fork_log = q.identity.rotations().to_vec();
-    fork_log.push(fork.clone());
-    let thief = bundle_with_log(&q.identity, fork_log, pka, &ka, b"thief");
+    let (pkb, _) = Ots::keygen(&[67u8; 32]);
+    let fork = event(2, &[42u8; 32], &pka, &pkb, ev1.hash()); // e2 is stolen
+    let thief = bundle_with_log(
+        &q.identity,
+        vec![ev1.clone(), fork.clone()],
+        pka,
+        &ka,
+        b"thief",
+    );
     assert_eq!(
-        verify_binding::<Sig>(&thief).unwrap(),
+        verify_binding::<Sig>(&thief).unwrap().0,
         id,
         "the fork is valid on its own"
     );
@@ -175,10 +225,8 @@ fn stolen_next_key_forks_and_first_seen_detects_it() {
         rx_b.accept::<Sig>(&honest).unwrap_err(),
         VerifyError::Duplicity
     );
-    assert!(verify_duplicity::<Sig>(
-        &rx_b.duplicity(&id).unwrap().first_seen,
-        &rx_b.duplicity(&id).unwrap().conflicting
-    ));
+    let ev = rx_b.duplicity(&id).unwrap();
+    assert!(verify_duplicity::<Sig>(&ev.first_seen, &ev.conflicting));
 }
 
 #[test]
@@ -191,36 +239,46 @@ fn duplicity_evidence_needs_two_valid_signatures() {
         "an event is not a fork of itself"
     );
     let mut forged = real.clone();
-    forged.operational_public_key = vec![7u8; 32];
+    forged.operational_commitment = [7u8; 48];
     assert!(
         !verify_duplicity::<Sig>(&real, &forged),
         "an unsigned alteration is not evidence"
     );
 }
-
 #[test]
-fn operational_key_must_not_be_an_establishment_key() {
-    // A log in which the operational key is the revealed key, or the
-    // committed successor, would let a thief of the operational key sign
-    // rotation events: the pre-0.9 weakness. Both are refused.
+fn keys_must_not_repeat_anywhere_in_the_log() {
+    // A log that reuses a key would let a thief of the old key sign again:
+    // an operational commitment equal to the next establishment commitment,
+    // or an operational key that served before.
     let q = Node::new(1, SourceName::SelfCertifying);
     let id = q.id();
-    let (pk1, k1) = Sig::keygen(&[101u8; 32]); // as the holder
-    let (pkn, _) = Sig::keygen(&[42u8; 32]);
+    let (pkn, _) = Ots::keygen(&[42u8; 32]);
 
-    let same_as_revealed = event(1, &pk1, &k1, &pk1, &pkn, id);
-    let b = bundle_with_log(&q.identity, vec![same_as_revealed], pk1.clone(), &k1, b"x");
+    // Operational commitment equal to the next establishment commitment.
+    let same_as_next = event(1, &[101u8; 32], &pkn, &pkn, id);
+    let (_, k0) = Sig::keygen(&[1u8; 32]);
+    let b = bundle_with_log(&q.identity, vec![same_as_next], pkn.clone(), &k0, b"x");
     assert_eq!(
         verify_binding::<Sig>(&b).unwrap_err(),
         VerifyError::KeyReuse
     );
 
-    let same_as_next = event(1, &pk1, &k1, &pkn, &pkn, id);
-    let b = bundle_with_log(&q.identity, vec![same_as_next], pkn, &k1, b"x");
+    // The inception's operational key designated again after a rotation.
+    let (k0_pk, _) = Sig::keygen(&[1u8; 32]);
+    let reuse_old = event(1, &[101u8; 32], &k0_pk, &pkn, id);
+    let b = bundle_with_log(&q.identity, vec![reuse_old], k0_pk, &k0, b"x");
     assert_eq!(
         verify_binding::<Sig>(&b).unwrap_err(),
         VerifyError::KeyReuse
     );
+}
+
+#[test]
+#[should_panic(expected = "reuses a key")]
+fn the_holder_refuses_to_reuse_a_key() {
+    let mut q = Node::new(1, SourceName::SelfCertifying);
+    // [1; 32] seeded the inception's operational key.
+    q.identity.rotate(&[1u8; 32], &[42u8; 32]);
 }
 
 #[test]
@@ -232,8 +290,8 @@ fn stolen_key_before_any_rotation_cannot_fork() {
     let (pk0, k0) = Sig::keygen(&[1u8; 32]);
     assert_eq!(pk0, q.identity.current_public_key());
     let (pka, _) = Sig::keygen(&[66u8; 32]);
-    let (pkb, _) = Sig::keygen(&[67u8; 32]);
-    let bad = event(1, &pk0, &k0, &pka, &pkb, q.id());
+    let (pkb, _) = Ots::keygen(&[67u8; 32]);
+    let bad = event_signed_by_op(1, &pk0, &k0, &pka, &pkb, q.id());
     let b = bundle_with_log(&q.identity, vec![bad], pka, &k0, b"thief");
     assert_eq!(
         verify_binding::<Sig>(&b).unwrap_err(),

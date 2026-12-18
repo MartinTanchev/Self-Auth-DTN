@@ -5,15 +5,15 @@ A node's identifier is the hash of its signed key history, so a receiver can
 tell **who sent a bundle from the bundle alone**: offline, with no lookup and
 no handshake, before any key bulletin has arrived.
 
-Research prototype, version 0.9.0. Post-quantum (ML-DSA-65, ML-KEM-1024,
-feature `pq`), `no_std`, tested against a real bundle agent (uD3TN), with
-Tamarin models of its security properties.
+Research prototype, version 0.9.0. Post-quantum (ML-DSA-87 or ML-DSA-65,
+LM-OTS, ML-KEM-1024, feature `pq`), `no_std`, tested against a real bundle
+agent (uD3TN), with Tamarin models of its security properties.
 
 ## Quick start
 
 ```sh
 cargo test --all-targets                      # test suite, mock crypto
-cargo test --all-targets --features pq        # same suite, ML-DSA-65 / ML-KEM-1024
+cargo test --all-targets --features pq        # adds the real-backend tests
 cargo run --example demo                      # narrated end-to-end walkthrough
 cargo run --release --example refscenario     # CCSDS lunar and Mars reference scenarios
 cargo build --lib --no-default-features --features pq --target thumbv7em-none-eabihf   # bare metal
@@ -24,7 +24,8 @@ make formal                                   # Tamarin proofs, one lemma at a t
 
 ## How it works
 
-**Binding now, authorization later.** `id = H(inception_record)`. The key
+**Binding now, authorization later.** `id = H(inception_record)` with H =
+SHA-384. The key
 material travels with the bundle, so anyone can check offline that the
 bundle was signed by the holder of that identifier, and imposters are refused
 on the spot. Whether the identifier *belongs* (is a member of a trusted
@@ -35,12 +36,16 @@ retroactively when the bulletin lands, instead of being discarded.
 **Rotation without changing identity.** KERI-style pre-committed rotation
 with split keys. *Establishment keys* control the identifier: each is
 committed by hash in advance, revealed by exactly one rotation event, signs
-that event, and is destroyed. *Operational keys* sign bundles; each rotation
-designates a fresh one. The identifier never changes.
+that event and is consumed. They are one-time signature keys (RFC 8554
+LM-OTS), because signing exactly once is their whole contract. *Operational
+keys* sign bundles (ML-DSA); each rotation event commits to the next one by
+hash, and the key itself travels with the bundle. The identifier never
+changes.
 
 - A thief with the operational key can impersonate the node only until its
-  next rotation or a revocation, and cannot fork its key log: every past
-  event was signed by an establishment key that no longer exists.
+  next rotation or a revocation, and cannot fork its key log: operational
+  keys cannot sign events, and every past event was signed by a one-time key
+  that has been used up.
 - A thief with the pre-committed next key can rotate the identifier; that is
   inherent to pre-rotation, so next keys stay offline. Receivers keep the
   key log they saw first, refuse a conflicting one, and keep both events as
@@ -76,10 +81,13 @@ another arrived first.
   `std` feature only adds hedged ML-DSA signing from OS randomness.
 - **One `unsafe` block** in the whole crate (volatile zeroing of secrets),
   `#![deny(unsafe_code)]` everywhere else.
-- **Pluggable crypto.** `SignatureScheme` and `KemScheme` traits, with real
-  backends (`fips204`, `fips203`, RustCrypto `chacha20poly1305`) and
-  deterministic mocks for tests; mocks are feature-gated out of production
-  builds.
+- **Pluggable crypto.** `SignatureScheme` (operational keys) names its
+  `OneTimeScheme` (establishment keys); `KemScheme` for encapsulation. Real
+  backends: `fips204` (ML-DSA-87, ML-DSA-65), in-crate LM-OTS over RustCrypto
+  `sha2`, `fips203` (ML-KEM-1024), RustCrypto `chacha20poly1305`. Every
+  signature carries a context label (inception, event, BIB, bulletin), and
+  the BIB binds the algorithm suite. Mocks are feature-gated out of
+  production builds.
 - **Hostile-input decoding.** A hand-written CBOR subset (RFC 8949) for the
   wire format. Lengths and counts are checked before anything is allocated,
   trailing bytes and unknown tags are refused, and key logs are capped at 64
@@ -227,9 +235,10 @@ in the git log.
 - The mock backends are insecure and for tests only. They are off by
   default (feature `mock`); this crate's tests and examples enable them
   through a dev-dependency.
-- The AEAD is RustCrypto's `chacha20poly1305` (audited by NCC Group). The
-  FIPS 204/203 crates pass NIST vectors but are not independently audited.
-  The in-crate SHA-256 hashes public material only.
+- The AEAD is RustCrypto's `chacha20poly1305` (audited by NCC Group) and the
+  hash RustCrypto's `sha2`. The FIPS 204/203 crates pass NIST vectors but
+  are not independently audited. LM-OTS is in-crate, checked against an
+  independent reference (`integrations/lmots_ref.py`), and not audited.
 
 ## License
 

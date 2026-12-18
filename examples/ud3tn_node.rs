@@ -21,11 +21,11 @@
 //! the protocol through a real bundle agent without a provisioning step.
 //!
 //! Built with `--features ud3tn` (mock crypto) or `--features "ud3tn pq"`
-//! (ML-DSA-65 / ML-KEM-1024). Both ends must use the same build.
+//! (ML-DSA-87, LM-OTS, ML-KEM-1024). Both ends must use the same build.
 
+use self_auth_dtn::hash::h;
 use self_auth_dtn::prelude::*;
 use self_auth_dtn::rng::OsRng;
-use self_auth_dtn::sha256::sha256;
 use self_auth_dtn::ud3tn::Aap2Client;
 use self_auth_dtn::verify::Sender;
 use std::io::{Read, Write};
@@ -33,11 +33,11 @@ use std::process::exit;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "pq")]
-type Sig = MlDsa65;
+type Sig = MlDsa87;
 #[cfg(feature = "pq")]
 type Kem = MlKem1024;
 #[cfg(feature = "pq")]
-const SUITE: u64 = SUITE_ML_DSA_65_SHA256;
+const SUITE: u64 = SUITE_ML_DSA_87_LMOTS_SHA384;
 
 #[cfg(not(feature = "pq"))]
 type Sig = MockSig;
@@ -53,7 +53,10 @@ const COLLECTIVE: &str = "lab";
 // ---------------------------------------------------------------------------
 
 fn lab_seed(kind: &str, name: &str) -> [u8; 32] {
-    sha256(format!("self-auth-dtn lab:{kind}:{name}").as_bytes())
+    let d = h(format!("self-auth-dtn lab:{kind}:{name}").as_bytes());
+    let mut s = [0u8; 32];
+    s.copy_from_slice(&d[..32]);
+    s
 }
 
 fn lab_identity(name: &str) -> Identity<Sig> {

@@ -11,25 +11,15 @@ use crate::aead::{self, NONCE_LEN};
 use crate::alloc_prelude::*;
 use crate::bulletin::Bulletin;
 use crate::crypto::{ctx, SignatureScheme};
-use crate::identity::{InceptionRecord, NodeId};
+use crate::hash::h;
+use crate::identity::NodeId;
 use crate::kem::KemScheme;
-use crate::keylog::{validate_chain, Identity, KeyEvent, VerifyError};
+use crate::keylog::{validate_material, ChainState, Identity, KeyEvent};
+pub use crate::keylog::{SelfAuthBlock, VerifyError};
 use crate::naming::SourceName;
 use crate::rng::CryptoRngCore;
-use crate::sha256::sha256;
 use crate::trust::{Applied, MemberRecord, TrustError, TrustStore};
 use alloc::collections::{BTreeMap, VecDeque};
-
-/// The self-auth extension block carried in a bundle.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SelfAuthBlock {
-    pub inception: InceptionRecord,
-    pub inception_sig: Vec<u8>,
-    pub rotations: Vec<KeyEvent>,
-    /// The current key, presented for convenience. Verification confirms it
-    /// equals the key derived from the chain, so it is never trusted blindly.
-    pub current_public_key: Vec<u8>,
-}
 
 /// The AEAD nonce. Every bundle encrypts under a fresh one-time key from its
 /// own encapsulation, so a fixed nonce is safe and removes a parameter the
@@ -114,32 +104,27 @@ impl Bundle {
         match &self.payload {
             Payload::Plain(p) => {
                 buf.push(0);
-                buf.extend_from_slice(&sha256(p));
+                buf.extend_from_slice(&h(p));
             }
             Payload::Confidential(bcb) => {
                 buf.push(1);
-                buf.extend_from_slice(&sha256(&bcb.kem_ciphertext));
+                buf.extend_from_slice(&h(&bcb.kem_ciphertext));
                 buf.extend_from_slice(&bcb.kem_epoch.to_be_bytes());
-                buf.extend_from_slice(&sha256(&bcb.sealed_payload));
+                buf.extend_from_slice(&h(&bcb.sealed_payload));
             }
         }
-        sha256(&buf).to_vec()
+        h(&buf).to_vec()
     }
 }
 
 /// Verify a bundle's binding. The whole offline check, needing nothing
 /// external.
-pub fn verify_binding<S: SignatureScheme>(bundle: &Bundle) -> Result<NodeId, VerifyError> {
-    let current_pk = validate_chain::<S>(
-        &bundle.self_auth.inception,
-        &bundle.self_auth.inception_sig,
-        &bundle.self_auth.rotations,
-        &bundle.source_id,
-    )?;
-
-    if current_pk != bundle.self_auth.current_public_key {
-        return Err(VerifyError::CurrentKeyMismatch);
-    }
+pub fn verify_binding<S: SignatureScheme>(
+    bundle: &Bundle,
+) -> Result<(NodeId, ChainState), VerifyError> {
+    // Walks the chain and checks the presented operational key against the
+    // newest commitment.
+    let state = validate_material::<S>(&bundle.self_auth, &bundle.source_id)?;
     // If the inception record committed to an ipn number, the bundle may not
     // claim a different one. Entitlement to the number is still the bulletin's
     // call; this only makes the *claim* non-equivocable, so two identities
@@ -152,14 +137,14 @@ pub fn verify_binding<S: SignatureScheme>(bundle: &Bundle) -> Result<NodeId, Ver
         }
     }
     if !S::verify(
-        &current_pk,
+        &bundle.self_auth.current_public_key,
         ctx::BIB,
         &bundle.protected_bytes(S::SUITE),
         &bundle.bib.signature,
     ) {
         return Err(VerifyError::BibSignature);
     }
-    Ok(bundle.source_id)
+    Ok((bundle.source_id, state))
 }
 
 // ---------------------------------------------------------------------------
@@ -186,20 +171,11 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
         Sender { id, name }
     }
 
-    fn block(&self) -> SelfAuthBlock {
-        SelfAuthBlock {
-            inception: self.id.inception().clone(),
-            inception_sig: self.id.inception_sig().to_vec(),
-            rotations: self.id.rotations().to_vec(),
-            current_public_key: self.id.current_public_key().to_vec(),
-        }
-    }
-
     fn finish(&self, payload: Payload) -> Bundle {
         let mut bundle = Bundle {
             source_id: self.id.node_id(),
             name: self.name.clone(),
-            self_auth: self.block(),
+            self_auth: self.id.material(),
             payload,
             bib: Bib {
                 signature: Vec::new(),
@@ -239,7 +215,7 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
         let aad = bcb_aad(&self.id.node_id(), kem_epoch, &kem_ciphertext);
         let sealed_payload = aead::seal(&shared, &BCB_NONCE, &aad, payload);
         // One-time key: wipe it the moment it has served its purpose.
-        crate::mac::wipe(&mut shared);
+        crate::wipe::wipe(&mut shared);
 
         Ok(self.finish(Payload::Confidential(Bcb {
             kem_ciphertext,
@@ -432,7 +408,7 @@ impl<K: KemScheme> Receiver<K> {
         bundle: &Bundle,
         now: u64,
     ) -> Result<Verdict, VerifyError> {
-        let node_id = verify_binding::<S>(bundle)?;
+        let (node_id, _) = verify_binding::<S>(bundle)?;
 
         // The presented log must agree with the one first seen here. Both
         // are valid hash chains, so it suffices to compare our newest event
@@ -515,7 +491,7 @@ impl<K: KemScheme> Receiver<K> {
                                 Ok(pt) => ReceivedPayload::Decrypted(pt),
                                 Err(_) => ReceivedPayload::Undecryptable,
                             };
-                        crate::mac::wipe(&mut shared);
+                        crate::wipe::wipe(&mut shared);
                         outcome
                     }
                     None => ReceivedPayload::Undecryptable,

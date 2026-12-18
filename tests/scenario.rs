@@ -70,7 +70,10 @@ fn rotation_preserves_the_identifier() {
     assert_ne!(q.identity.current_public_key().to_vec(), key_before);
 
     // A bundle signed by the rotated key still verifies offline.
-    assert_eq!(verify_binding::<Sig>(&q.send(b"after")).unwrap(), id_before);
+    assert_eq!(
+        verify_binding::<Sig>(&q.send(b"after")).unwrap().0,
+        id_before
+    );
 }
 
 #[test]
@@ -82,7 +85,7 @@ fn multiple_rotations_validate() {
 
     let bundle = q.send(b"payload");
     assert_eq!(bundle.self_auth.rotations.len(), 2);
-    assert_eq!(verify_binding::<Sig>(&bundle).unwrap(), id);
+    assert_eq!(verify_binding::<Sig>(&bundle).unwrap().0, id);
 }
 
 // --- rejection paths -------------------------------------------------------
@@ -150,7 +153,7 @@ fn broken_chain_is_rejected() {
     let mut q = Node::new(1, SourceName::SelfCertifying);
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let mut bundle = q.send(b"payload");
-    bundle.self_auth.rotations[0].prior_event_hash = [0u8; 32];
+    bundle.self_auth.rotations[0].prior_event_hash = [0u8; 48];
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),

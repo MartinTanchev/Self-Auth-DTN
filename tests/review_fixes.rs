@@ -66,10 +66,10 @@ fn lifted_bcb_does_not_open_under_another_identifier() {
 
 #[test]
 fn bcb_aad_binds_source_epoch_and_ciphertext() {
-    let base = bcb_aad(&[1u8; 32], 0, b"ct");
-    assert_ne!(base, bcb_aad(&[2u8; 32], 0, b"ct"), "source");
-    assert_ne!(base, bcb_aad(&[1u8; 32], 1, b"ct"), "epoch");
-    assert_ne!(base, bcb_aad(&[1u8; 32], 0, b"cu"), "ciphertext");
+    let base = bcb_aad(&[1u8; 48], 0, b"ct");
+    assert_ne!(base, bcb_aad(&[2u8; 48], 0, b"ct"), "source");
+    assert_ne!(base, bcb_aad(&[1u8; 48], 1, b"ct"), "epoch");
+    assert_ne!(base, bcb_aad(&[1u8; 48], 0, b"cu"), "ciphertext");
 }
 
 #[test]
