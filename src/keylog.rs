@@ -136,7 +136,7 @@ pub enum VerifyError {
     /// The presented key log conflicts with the one this receiver first saw
     /// for this identifier. Proof that an establishment key was used twice,
     /// by a thief or by the holder. The receiver keeps its first-seen log and
-    /// records the evidence (`verify::Receiver::duplicity`).
+    /// records checkable evidence (`verify::Receiver::duplicity`).
     Duplicity,
     /// The bundle claims an ipn node number different from the one committed
     /// in its own inception record.
@@ -267,17 +267,46 @@ pub fn validate_material<S: SignatureScheme>(
     )
 }
 
-/// Check third-party evidence of duplicity: two distinct rotation events at
-/// the same position of the same log, both signed by the establishment key
-/// they reveal. Valid evidence proves that key was used twice, so it can
-/// justify a revocation by anyone holding it.
-pub fn verify_duplicity<S: SignatureScheme>(a: &KeyEvent, b: &KeyEvent) -> bool {
-    a != b
-        && a.event_index == b.event_index
-        && a.prior_event_hash == b.prior_event_hash
-        && a.revealed_public_key == b.revealed_public_key
-        && Est::<S>::verify(&a.revealed_public_key, ctx::EVENT, &a.body(), &a.signature)
-        && Est::<S>::verify(&b.revealed_public_key, ctx::EVENT, &b.body(), &b.signature)
+/// Evidence of duplicity: two different rotation events at the same position
+/// of one identifier's log, both validly signed by the establishment key
+/// they reveal, with the path that ties them to the identifier.
+///
+/// The path matters. Without it the two events prove only that *some* key
+/// signed twice; anyone could equivocate in a log of their own and label the
+/// result with someone else's identifier.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DuplicityEvidence {
+    pub node_id: NodeId,
+    pub inception: InceptionRecord,
+    pub inception_sig: Vec<u8>,
+    /// Events 1 to i-1, where i is the position of the conflict.
+    pub prefix: Vec<KeyEvent>,
+    pub first_seen: KeyEvent,
+    pub conflicting: KeyEvent,
+}
+
+/// Check [`DuplicityEvidence`] with nothing in hand. Valid evidence proves
+/// that `node_id`'s establishment key at the conflicting position signed two
+/// different events, which the honest holder never does: the identifier
+/// should be revoked.
+pub fn verify_duplicity<S: SignatureScheme>(ev: &DuplicityEvidence) -> bool {
+    if ev.prefix.len() >= MAX_KEY_EVENTS {
+        return false;
+    }
+    let state = match walk_chain::<S>(&ev.inception, &ev.inception_sig, &ev.prefix, &ev.node_id) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let index = state.len + 1;
+    let fits = |e: &KeyEvent| {
+        e.event_index == index
+            && e.prior_event_hash == state.head
+            && h(&e.revealed_public_key) == state.next_commitment
+            && Est::<S>::verify(&e.revealed_public_key, ctx::EVENT, &e.body(), &e.signature)
+    };
+    // Different *bodies*: two signatures over the same body are not
+    // equivocation.
+    ev.first_seen.body() != ev.conflicting.body() && fits(&ev.first_seen) && fits(&ev.conflicting)
 }
 
 /// Holder-side identity state: the current operational keypair and the

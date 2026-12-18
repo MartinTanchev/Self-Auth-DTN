@@ -11,8 +11,8 @@
 //! bundles are signed by a separate operational key. Since 0.10 establishment
 //! keys are one-time signature keys (LM-OTS on the real suite) and events
 //! commit to operational keys by hash. Receivers keep the key log they first
-//! saw and refuse conflicting ones, recording the evidence. These tests pin
-//! all of that.
+//! saw and refuse conflicting ones, recording evidence that ties the two
+//! events to the identifier. These tests pin all of that.
 
 mod common;
 use common::*;
@@ -211,7 +211,8 @@ fn stolen_next_key_forks_and_first_seen_detects_it() {
     );
     let ev = rx_a.duplicity(&id).unwrap();
     assert_eq!((&ev.first_seen, &ev.conflicting), (&honest_ev2, &fork));
-    assert!(verify_duplicity::<Sig>(&ev.first_seen, &ev.conflicting));
+    assert_eq!(ev.prefix, vec![ev1.clone()]);
+    assert!(verify_duplicity::<Sig>(ev));
     assert!(
         rx_a.accept::<Sig>(&q.send(b"honest-again")).is_ok(),
         "first seen stays usable"
@@ -225,8 +226,34 @@ fn stolen_next_key_forks_and_first_seen_detects_it() {
         rx_b.accept::<Sig>(&honest).unwrap_err(),
         VerifyError::Duplicity
     );
-    let ev = rx_b.duplicity(&id).unwrap();
-    assert!(verify_duplicity::<Sig>(&ev.first_seen, &ev.conflicting));
+    assert!(verify_duplicity::<Sig>(rx_b.duplicity(&id).unwrap()));
+}
+
+#[test]
+fn a_fork_at_an_earlier_position_yields_evidence_at_the_fork_point() {
+    // The receiver holds a two-event log; the conflicting log diverges at
+    // event 1. Evidence must name event 1 (both events share a prior hash
+    // there), not the newest event.
+    let mut q = Node::new(1, SourceName::SelfCertifying);
+    q.identity.rotate(&[142u8; 32], &[42u8; 32]);
+    q.identity.rotate(&[143u8; 32], &[43u8; 32]);
+    let id = q.id();
+    let mut rx = receiver_for("mars-a", &[0u8; 32]);
+    rx.accept::<Sig>(&q.send(b"honest")).unwrap();
+
+    // Same e1 (stolen seed [101; 32]), different commitments.
+    let (pka, ka) = Sig::keygen(&[66u8; 32]);
+    let (pkb, _) = Ots::keygen(&[67u8; 32]);
+    let fork1 = event(1, &[101u8; 32], &pka, &pkb, id);
+    let thief = bundle_with_log(&q.identity, vec![fork1.clone()], pka, &ka, b"thief");
+    assert_eq!(
+        rx.accept::<Sig>(&thief).unwrap_err(),
+        VerifyError::Duplicity
+    );
+    let ev = rx.duplicity(&id).unwrap();
+    assert!(ev.prefix.is_empty());
+    assert_eq!(ev.conflicting, fork1);
+    assert!(verify_duplicity::<Sig>(ev));
 }
 
 #[test]
@@ -234,17 +261,75 @@ fn duplicity_evidence_needs_two_valid_signatures() {
     let mut q = Node::new(1, SourceName::SelfCertifying);
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let real = q.identity.rotations()[0].clone();
+    let evidence = |a: &KeyEvent, b: &KeyEvent| DuplicityEvidence {
+        node_id: q.id(),
+        inception: q.identity.inception().clone(),
+        inception_sig: q.identity.inception_sig().to_vec(),
+        prefix: Vec::new(),
+        first_seen: a.clone(),
+        conflicting: b.clone(),
+    };
     assert!(
-        !verify_duplicity::<Sig>(&real, &real),
+        !verify_duplicity::<Sig>(&evidence(&real, &real)),
         "an event is not a fork of itself"
     );
     let mut forged = real.clone();
     forged.operational_commitment = [7u8; 48];
     assert!(
-        !verify_duplicity::<Sig>(&real, &forged),
+        !verify_duplicity::<Sig>(&evidence(&real, &forged)),
         "an unsigned alteration is not evidence"
     );
 }
+
+#[test]
+fn duplicity_evidence_cannot_frame_another_identifier() {
+    // Mallory equivocates in her own log: she holds her next establishment
+    // key, so she can sign two different event 2s. The two events alone
+    // would pass a check that only looks at the events; the evidence must
+    // also tie them to the identifier it accuses.
+    let mut victim = Node::new(1, SourceName::SelfCertifying);
+    victim.identity.rotate(&[142u8; 32], &[42u8; 32]);
+    let mut mallory = Node::new(2, SourceName::SelfCertifying);
+    mallory.identity.rotate(&[152u8; 32], &[52u8; 32]);
+    let m_ev1 = mallory.identity.rotations()[0].clone();
+    let (pka, _) = Sig::keygen(&[70u8; 32]);
+    let (pkb, _) = Sig::keygen(&[71u8; 32]);
+    let (pkn, _) = Ots::keygen(&[72u8; 32]);
+    let a = event(2, &[52u8; 32], &pka, &pkn, m_ev1.hash());
+    let b = event(2, &[52u8; 32], &pkb, &pkn, m_ev1.hash());
+
+    // Against her own identifier, with her own path: valid evidence.
+    let own = DuplicityEvidence {
+        node_id: mallory.id(),
+        inception: mallory.identity.inception().clone(),
+        inception_sig: mallory.identity.inception_sig().to_vec(),
+        prefix: vec![m_ev1.clone()],
+        first_seen: a.clone(),
+        conflicting: b.clone(),
+    };
+    assert!(verify_duplicity::<Sig>(&own));
+
+    // Relabelled with the victim's identifier: refused (the inception record
+    // does not hash to it).
+    let relabelled = DuplicityEvidence {
+        node_id: victim.id(),
+        ..own.clone()
+    };
+    assert!(!verify_duplicity::<Sig>(&relabelled));
+
+    // With the victim's real inception and prefix: refused (the events do not
+    // chain to the victim's log, nor reveal its committed key).
+    let grafted = DuplicityEvidence {
+        node_id: victim.id(),
+        inception: victim.identity.inception().clone(),
+        inception_sig: victim.identity.inception_sig().to_vec(),
+        prefix: victim.identity.rotations().to_vec(),
+        first_seen: a,
+        conflicting: b,
+    };
+    assert!(!verify_duplicity::<Sig>(&grafted));
+}
+
 #[test]
 fn keys_must_not_repeat_anywhere_in_the_log() {
     // A log that reuses a key would let a thief of the old key sign again:

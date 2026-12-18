@@ -48,9 +48,11 @@ changes.
   that has been used up.
 - A thief with the pre-committed next key can rotate the identifier; that is
   inherent to pre-rotation, so next keys stay offline. Receivers keep the
-  key log they saw first, refuse a conflicting one, and keep both events as
-  `DuplicityEvidence` that anyone can verify and use to justify a
-  revocation.
+  key log they saw first, refuse a conflicting one, and keep
+  `DuplicityEvidence`: the two conflicting events *and* the path from the
+  inception record to them, so anyone can check that the fork belongs to the
+  identifier it accuses (without the path, a node could equivocate in its own
+  log and blame someone else).
 
 **Federation.** Peering is another bulletin carrying the other collective's
 root key. Trust is pairwise and does not chain: A trusts B and B trusts C

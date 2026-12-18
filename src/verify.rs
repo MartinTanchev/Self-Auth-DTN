@@ -12,10 +12,10 @@ use crate::alloc_prelude::*;
 use crate::bulletin::Bulletin;
 use crate::crypto::{ctx, SignatureScheme};
 use crate::hash::h;
-use crate::identity::NodeId;
+use crate::identity::{InceptionRecord, NodeId};
 use crate::kem::KemScheme;
 use crate::keylog::{validate_material, ChainState, Identity, KeyEvent};
-pub use crate::keylog::{SelfAuthBlock, VerifyError};
+pub use crate::keylog::{DuplicityEvidence, SelfAuthBlock, VerifyError};
 use crate::naming::SourceName;
 use crate::rng::CryptoRngCore;
 use crate::trust::{Applied, MemberRecord, TrustError, TrustStore};
@@ -296,9 +296,8 @@ pub struct Receiver<K: KemScheme> {
     /// The key log this receiver first saw per identifier, extended only by
     /// logs that agree with it. Refusing strict prefixes closes the stale-key
     /// replay window once a rotation has reached us; refusing conflicts
-    /// detects forks. Stored as its length and newest event: events chain by
-    /// hash, so agreeing on the newest event means agreeing on all before it,
-    /// and the event itself is what fork evidence needs.
+    /// detects forks. Stored in full: fork evidence needs the path from the
+    /// inception record to the fork point.
     key_logs: BTreeMap<NodeId, SeenLog>,
     /// First fork seen per identifier, kept as checkable evidence.
     duplicity: BTreeMap<NodeId, DuplicityEvidence>,
@@ -307,20 +306,9 @@ pub struct Receiver<K: KemScheme> {
 /// What a receiver keeps of an identifier's key log.
 #[derive(Clone, Debug)]
 struct SeenLog {
-    len: usize,
-    newest: Option<KeyEvent>,
-}
-
-/// Two validly signed rotation events at the same position of one
-/// identifier's log: the one this receiver saw first, and a conflicting one.
-/// Check with [`crate::keylog::verify_duplicity`]. Valid evidence proves the
-/// revealed establishment key signed twice, which the honest holder never
-/// does: the identifier should be revoked.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DuplicityEvidence {
-    pub node_id: NodeId,
-    pub first_seen: KeyEvent,
-    pub conflicting: KeyEvent,
+    inception: InceptionRecord,
+    inception_sig: Vec<u8>,
+    events: Vec<KeyEvent>,
 }
 
 impl<K: KemScheme> Receiver<K> {
@@ -420,14 +408,17 @@ impl<K: KemScheme> Receiver<K> {
         let presented = &bundle.self_auth.rotations;
         let mut extends = true;
         if let Some(seen) = self.key_logs.get(&node_id) {
-            if presented.len() < seen.len {
-                return Err(VerifyError::StaleKeyLog);
-            }
-            if let Some(ours) = &seen.newest {
-                let theirs = &presented[seen.len - 1];
-                if theirs != ours {
+            // Agreement event by event over the common prefix. The first
+            // disagreement is the fork point; both events there name the same
+            // prior event, so the prefix before it ties them to the
+            // identifier.
+            for (k, (theirs, ours)) in presented.iter().zip(seen.events.iter()).enumerate() {
+                if theirs.body() != ours.body() {
                     let evidence = DuplicityEvidence {
                         node_id,
+                        inception: seen.inception.clone(),
+                        inception_sig: seen.inception_sig.clone(),
+                        prefix: seen.events[..k].to_vec(),
                         first_seen: ours.clone(),
                         conflicting: theirs.clone(),
                     };
@@ -435,7 +426,10 @@ impl<K: KemScheme> Receiver<K> {
                     return Err(VerifyError::Duplicity);
                 }
             }
-            extends = presented.len() > seen.len;
+            if presented.len() < seen.events.len() {
+                return Err(VerifyError::StaleKeyLog);
+            }
+            extends = presented.len() > seen.events.len();
         }
 
         // Cap tracked state: identifiers are free to mint, so evict when full.
@@ -470,8 +464,9 @@ impl<K: KemScheme> Receiver<K> {
             self.key_logs.insert(
                 node_id,
                 SeenLog {
-                    len: presented.len(),
-                    newest: presented.last().cloned(),
+                    inception: bundle.self_auth.inception.clone(),
+                    inception_sig: bundle.self_auth.inception_sig.clone(),
+                    events: presented.clone(),
                 },
             );
         }
@@ -582,7 +577,7 @@ impl<K: KemScheme> Receiver<K> {
 
     /// Length of the key log this receiver holds for an identifier, if any.
     pub fn watermark(&self, node_id: &NodeId) -> Option<u32> {
-        self.key_logs.get(node_id).map(|l| l.len as u32)
+        self.key_logs.get(node_id).map(|l| l.events.len() as u32)
     }
 
     /// Evidence of a fork in an identifier's key log, if this receiver has

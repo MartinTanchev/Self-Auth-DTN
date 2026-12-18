@@ -62,15 +62,15 @@ pub mod prelude {
     #[cfg(feature = "mock")]
     pub use crate::kem::MockKem;
     pub use crate::keylog::{
-        validate_material, verify_duplicity, ChainState, Identity, KeyEvent, SelfAuthBlock,
-        VerifyError,
+        validate_material, verify_duplicity, ChainState, DuplicityEvidence, Identity, KeyEvent,
+        SelfAuthBlock, VerifyError,
     };
     pub use crate::naming::SourceName;
     pub use crate::rng::{CryptoRngCore, SeededRng};
     pub use crate::trust::{Applied, MemberRecord, TrustError, TrustStore};
     pub use crate::verify::{
-        verify_binding, Bcb, Bib, Bundle, DuplicityEvidence, Payload, ReceivedPayload, Receiver,
-        SendError, Sender, Verdict,
+        verify_binding, Bcb, Bib, Bundle, Payload, ReceivedPayload, Receiver, SendError, Sender,
+        Verdict,
     };
     pub use crate::wire::{
         adu_kind, decode_bcb, decode_bulletin, decode_bundle, decode_self_auth, encode_bcb,
