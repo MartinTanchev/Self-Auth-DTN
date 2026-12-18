@@ -353,15 +353,15 @@ fn cmd_listen(a: &Args) {
                     }
                     Ok(b) => match rx.apply_bulletin_at::<Sig>(&b, at) {
                         Ok(Applied::Member(id)) => println!(
-                            "[{src}] bulletin: {} is a member of {}; {} held bundle(s) promotable",
+                            "[{src}] bulletin: {} is a member of {}; {} held bundle(s) promoted",
                             short(&id),
                             b.issuer,
-                            rx.promotable_history(&id).len()
+                            rx.take_promotable(&id).len()
                         ),
                         Ok(Applied::Revoked(id)) => println!(
                             "[{src}] bulletin: {} revoked; {} held bundle(s) still promotable",
                             short(&id),
-                            rx.promotable_history(&id).len()
+                            rx.take_promotable(&id).len()
                         ),
                         Ok(other) => println!("[{src}] bulletin: {other:?}"),
                         Err(TrustError::StaleSequence { seen, got }) if seen == got => {
@@ -413,9 +413,9 @@ fn cmd_listen(a: &Args) {
                             }
                         };
                         println!(
-                            "[{src}] bundle from {}: binding ok, {auth}, {body}, {} accumulated",
+                            "[{src}] bundle from {}: binding ok, {auth}, {body}, {} held",
                             short(&v.node_id),
-                            v.accumulated
+                            v.held
                         );
                     }
                 }

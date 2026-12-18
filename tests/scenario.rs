@@ -19,18 +19,17 @@ fn window_before_the_bulletin() {
 
     // First contact, no bulletin held. Binding verifies from the bundle alone.
     let v1 = rx.accept::<Sig>(&q.send(b"frame-1")).unwrap();
-    assert!(v1.binding_verified);
     assert_eq!(v1.node_id, q.id());
     assert_eq!(v1.authorization, Err(TrustError::NotAMember));
     assert!(!v1.is_authorized());
 
-    // More bundles accumulate under the same proven identifier.
+    // More bundles are held under the same proven identifier.
     rx.accept::<Sig>(&q.send(b"frame-2")).unwrap();
     let v3 = rx.accept::<Sig>(&q.send(b"frame-3")).unwrap();
-    assert_eq!(v3.accumulated, 3);
+    assert_eq!(v3.held, 3);
     assert_eq!(rx.history(&q.id()).len(), 3);
 
-    // The bulletin lands. The whole accumulated history is authorized at once,
+    // The bulletin lands. Everything held is authorized at once,
     // because the identifier in the bulletin is the same object we were checking.
     let bulletin = authority.announce_member(&q.id(), None, &q.kem_public);
     assert_eq!(
@@ -41,6 +40,28 @@ fn window_before_the_bulletin() {
     let after = rx.authorization(&q.id(), &q.name).unwrap();
     assert_eq!(after.collective, "mars-a");
     assert_eq!(rx.history(&q.id()).len(), 3); // nothing was discarded
+
+    // Promotion hands the held bundles over and clears them.
+    let promoted = rx.take_promotable(&q.id());
+    assert_eq!(
+        promoted,
+        vec![
+            b"frame-1".to_vec(),
+            b"frame-2".to_vec(),
+            b"frame-3".to_vec()
+        ]
+    );
+    assert_eq!(rx.held(&q.id()), 0);
+    assert!(
+        rx.take_promotable(&q.id()).is_empty(),
+        "taking twice yields nothing"
+    );
+
+    // Now authorized: new bundles are delivered, not held.
+    let v4 = rx.accept::<Sig>(&q.send(b"frame-4")).unwrap();
+    assert!(v4.is_authorized());
+    assert_eq!(v4.held, 0);
+    assert_eq!(rx.held(&q.id()), 0);
 }
 
 #[test]
@@ -140,7 +161,7 @@ fn rotation_without_successor_possession_is_rejected() {
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let mut bundle = q.send(b"payload");
 
-    bundle.self_auth.rotations[0].signature = vec![0u8; 32];
+    bundle.self_auth.rotations[0].signature = vec![0u8; 48];
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),
@@ -178,7 +199,7 @@ fn out_of_order_event_is_rejected() {
 fn tampered_inception_signature_is_rejected() {
     let q = Node::new(1, SourceName::SelfCertifying);
     let mut bundle = q.send(b"payload");
-    bundle.self_auth.inception_sig = vec![0u8; 32];
+    bundle.self_auth.inception_sig = vec![0u8; 48];
 
     assert_eq!(
         verify_binding::<Sig>(&bundle).unwrap_err(),
@@ -216,12 +237,12 @@ fn rotation_watermark_cuts_off_a_stolen_key() {
 
     // Before the rotation reaches this receiver, the thief's bundle verifies:
     // this is the window the design bounds, not one it eliminates.
-    assert!(rx.accept::<Sig>(&thief_bundle).unwrap().binding_verified);
+    assert!(rx.accept::<Sig>(&thief_bundle).is_ok());
 
     // The legitimate node rotates and its next bundle reaches the receiver.
     q.identity.rotate(&[142u8; 32], &[42u8; 32]);
     let post = q.send(b"legitimate-post-rotation");
-    assert!(rx.accept::<Sig>(&post).unwrap().binding_verified);
+    assert!(rx.accept::<Sig>(&post).is_ok());
     assert_eq!(rx.watermark(&q.id()), Some(1));
 
     // From now on the thief is cut off here: the old log is stale.

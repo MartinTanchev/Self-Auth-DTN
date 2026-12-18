@@ -22,11 +22,10 @@ fn two_rovers_from_different_agencies() {
 
     // --- Encounter, before any peering exists ---
     let v1 = rover_a.accept::<Sig>(&rover_b.send(b"survey-1")).unwrap();
-    assert!(v1.binding_verified, "binding works with no bulletin at all");
     assert_eq!(v1.authorization, Err(TrustError::NotAMember));
 
     rover_a.accept::<Sig>(&rover_b.send(b"survey-2")).unwrap();
-    assert_eq!(rover_a.accumulated(&rover_b.id()), 2);
+    assert_eq!(rover_a.held(&rover_b.id()), 2);
 
     // B's own collective vouches for it. A cannot use this yet: it does not know
     // agency-b's root key, so the bulletin is from an unknown issuer.
@@ -52,12 +51,16 @@ fn two_rovers_from_different_agencies() {
         Applied::Member(rover_b.id())
     );
 
-    // The history accumulated before any of this is now authorized, retroactively.
+    // The bundles held before any of this are now authorized, retroactively.
     let record = rover_a
         .authorization(&rover_b.id(), &rover_b.name)
         .expect("foreign node now authorized");
     assert_eq!(record.collective, "agency-b");
-    assert_eq!(rover_a.accumulated(&rover_b.id()), 2);
+    assert_eq!(rover_a.held(&rover_b.id()), 2);
+    assert_eq!(
+        rover_a.take_promotable(&rover_b.id()),
+        vec![b"survey-1".to_vec(), b"survey-2".to_vec()]
+    );
 }
 
 /// Trust is pairwise. If A peers with B, and B peers with C, A does not trust C.
@@ -115,7 +118,6 @@ fn revocation_bounds_key_theft_in_time() {
 
     // Binding still verifies (the maths is unchanged), but authorization is gone.
     let after = rx.accept::<Sig>(&q.send(b"more-malice")).unwrap();
-    assert!(after.binding_verified);
     assert_eq!(
         after.authorization,
         Err(TrustError::Revoked(RevocationReason::KeyCompromise))
@@ -169,7 +171,6 @@ fn extension_block_naming_binds_ipn_only_via_bulletin() {
     // The attacker's binding verifies (it really does hold its own key), but the
     // ipn claim is unvouched, so authorization fails.
     let a = rx.accept::<Sig>(&attacker.send(b"spoof")).unwrap();
-    assert!(a.binding_verified);
     assert_eq!(a.authorization, Err(TrustError::NotAMember));
 }
 
@@ -186,8 +187,6 @@ fn ipn_binding_mismatch_is_caught() {
 
     node.name = SourceName::Ipn(42);
     let v = rx.accept::<Sig>(&node.send(b"escalate")).unwrap();
-
-    assert!(v.binding_verified);
     assert_eq!(
         v.authorization,
         Err(TrustError::IpnBindingMismatch {
@@ -216,7 +215,7 @@ fn confidentiality_requires_the_destination_key() {
         &sender_trust,
         &dest.id(),
         b"secret",
-        &mut SeededRng::from_seed(&[7u8; 32]),
+        &mut rng(7),
     );
     assert_eq!(attempt.unwrap_err(), SendError::NoDestinationKey);
 
@@ -232,12 +231,7 @@ fn confidentiality_requires_the_destination_key() {
     // Now confidentiality is possible.
     let sealed = sender_node
         .sender()
-        .send_confidential::<Kem, _>(
-            &sender_trust,
-            &dest.id(),
-            b"secret",
-            &mut SeededRng::from_seed(&[7u8; 32]),
-        )
+        .send_confidential::<Kem, _>(&sender_trust, &dest.id(), b"secret", &mut rng(7))
         .expect("destination key now known");
 
     // A bystander holding the wrong decapsulation key sees the binding verify
@@ -245,13 +239,11 @@ fn confidentiality_requires_the_destination_key() {
     let (_ek, wrong_dk) = Kem::keygen(&[123u8; 32]);
     let mut bystander = receiver_with_kem("mars-a", authority.root_public_key(), wrong_dk);
     let vb = bystander.accept::<Sig>(&sealed).unwrap();
-    assert!(vb.binding_verified);
     assert_eq!(vb.payload, ReceivedPayload::Undecryptable);
 
     // The destination decrypts it, and its binding verifies as usual.
     let mut dest_rx = receiver_with_kem("mars-a", authority.root_public_key(), dest.kem_secret);
     let v = dest_rx.accept::<Sig>(&sealed).unwrap();
-    assert!(v.binding_verified);
     assert_eq!(v.payload, ReceivedPayload::Decrypted(b"secret".to_vec()));
     assert_eq!(dest_rx.history(&sender_node.id())[0], b"secret");
 }
@@ -271,12 +263,7 @@ fn confidential_bundle_integrity_is_publicly_checkable() {
 
     let mut sealed = sender_node
         .sender()
-        .send_confidential::<Kem, _>(
-            &sender_trust,
-            &dest.id(),
-            b"secret",
-            &mut SeededRng::from_seed(&[7u8; 32]),
-        )
+        .send_confidential::<Kem, _>(&sender_trust, &dest.id(), b"secret", &mut rng(7))
         .unwrap();
 
     // An intermediate router, holding no keys at all, can still verify binding.
@@ -353,6 +340,8 @@ fn promotion_is_gated_by_receipt_time() {
 
     rx.accept_at::<Sig>(&q.send(b"early"), 10).unwrap();
     rx.accept_at::<Sig>(&q.send(b"late"), 90).unwrap();
+    rx.apply_bulletin::<Sig>(&authority.announce_member(&q.id(), None, &q.kem_public))
+        .unwrap();
 
     // The collective learns the key was stolen and asserts the compromise
     // began at t=50.
@@ -363,7 +352,7 @@ fn promotion_is_gated_by_receipt_time() {
     ))
     .unwrap();
 
-    assert_eq!(rx.promotable_history(&q.id()), vec![b"early".as_slice()]);
+    assert_eq!(rx.promotable_history(&q.id()), vec![b"early".to_vec()]);
     assert_eq!(rx.history(&q.id()).len(), 2, "the raw record is untouched");
 }
 
@@ -376,6 +365,8 @@ fn unknown_onset_revocation_voids_the_history() {
     let mut rx = receiver_for("mars-a", authority.root_public_key());
 
     rx.accept_at::<Sig>(&q.send(b"anything"), 10).unwrap();
+    rx.apply_bulletin::<Sig>(&authority.announce_member(&q.id(), None, &q.kem_public))
+        .unwrap();
     rx.apply_bulletin::<Sig>(&authority.revoke(&q.id(), RevocationReason::KeyCompromise))
         .unwrap();
 
@@ -409,11 +400,19 @@ fn newer_membership_readmits_after_revocation() {
 /// window against it.
 #[test]
 fn member_watermark_survives_identifier_flood() {
-    use self_auth_dtn::verify::MAX_SOURCES;
-
     let mut authority = Authority::<Sig>::new("mars-a", &[9u8; 32]);
     let mut q = Node::new(1, SourceName::SelfCertifying);
-    let mut rx = receiver_for("mars-a", authority.root_public_key());
+    let limits = ReceiverLimits {
+        max_watermarks: 256,
+        max_full_logs: 32,
+        ..ReceiverLimits::default()
+    };
+    let (_, dk) = Kem::keygen(&[250u8; 32]);
+    let mut rx = Receiver::<Kem>::with_limits(
+        TrustStore::new("mars-a", authority.root_public_key()),
+        dk,
+        limits,
+    );
     rx.apply_bulletin::<Sig>(&authority.announce_member(&q.id(), None, &q.kem_public))
         .unwrap();
 
@@ -425,7 +424,7 @@ fn member_watermark_survives_identifier_flood() {
     assert_eq!(rx.watermark(&q.id()), Some(1));
 
     // Flood: mint enough identifiers to wrap the source table.
-    for i in 0..(MAX_SOURCES + 8) {
+    for i in 0..(limits.max_watermarks + 8) {
         let mut s0 = [0u8; 32];
         s0[..8].copy_from_slice(&(i as u64).to_be_bytes());
         s0[8] = 101;
@@ -653,12 +652,7 @@ fn bundle_outliving_its_epoch_is_undecryptable() {
     trust_old.apply::<Sig>(&b0).unwrap();
     let sealed_e0 = sender_node
         .sender()
-        .send_confidential::<Kem, _>(
-            &trust_old,
-            &dest.id(),
-            b"old-epoch",
-            &mut SeededRng::from_seed(&[5u8; 32]),
-        )
+        .send_confidential::<Kem, _>(&trust_old, &dest.id(), b"old-epoch", &mut rng(5))
         .unwrap();
 
     // A sender holding both bulletins seals under the newest epoch, 100.
@@ -667,12 +661,7 @@ fn bundle_outliving_its_epoch_is_undecryptable() {
     trust_new.apply::<Sig>(&b100).unwrap();
     let sealed_e100 = sender_node
         .sender()
-        .send_confidential::<Kem, _>(
-            &trust_new,
-            &dest.id(),
-            b"new-epoch",
-            &mut SeededRng::from_seed(&[6u8; 32]),
-        )
+        .send_confidential::<Kem, _>(&trust_new, &dest.id(), b"new-epoch", &mut rng(6))
         .unwrap();
 
     // The destination holds both decapsulation keys and reads both bundles.
@@ -859,4 +848,25 @@ fn two_peers_claiming_one_node_leave_it_contested() {
         rx.authorization(&n.id(), &n.name).unwrap().collective,
         "agency-b"
     );
+}
+
+/// Held bundles from a contested source are not promoted.
+#[test]
+fn contested_sources_are_not_promoted() {
+    let mut agency_a = Authority::<Sig>::new("agency-a", &[10u8; 32]);
+    let mut agency_b = Authority::<Sig>::new("agency-b", &[20u8; 32]);
+    let mut agency_c = Authority::<Sig>::new("agency-c", &[30u8; 32]);
+    let mut rx = receiver_for("agency-a", agency_a.root_public_key());
+    for peer in [&agency_b, &agency_c] {
+        rx.apply_bulletin::<Sig>(&agency_a.announce_peer(peer.name(), peer.root_public_key()))
+            .unwrap();
+    }
+    let n = Node::new(4, SourceName::SelfCertifying);
+    rx.accept_at::<Sig>(&n.send(b"held"), 5).unwrap();
+    rx.apply_bulletin::<Sig>(&agency_b.announce_member(&n.id(), None, &n.kem_public))
+        .unwrap();
+    rx.apply_bulletin::<Sig>(&agency_c.announce_member(&n.id(), None, &n.kem_public))
+        .unwrap();
+    assert!(rx.take_promotable(&n.id()).is_empty());
+    assert_eq!(rx.held(&n.id()), 1);
 }

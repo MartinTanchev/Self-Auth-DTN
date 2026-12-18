@@ -160,13 +160,16 @@ fn window_promotion_and_confidentiality_through_aap2() {
         v.payload,
         ReceivedPayload::Decrypted(b"for b only".to_vec())
     );
-    assert_eq!(v.accumulated, 2);
+    assert_eq!(v.held, 2);
 
     let (_, p) = rx.receive().unwrap();
     assert_eq!(adu_kind(&p), Some(ADU_BULLETIN));
     let bulletin = decode_bulletin(&p).unwrap();
     b.apply_bulletin_at::<MockSig>(&bulletin, 102).unwrap();
-    assert_eq!(b.promotable_history(&a.node_id()).len(), 2);
+    assert_eq!(
+        b.take_promotable(&a.node_id()),
+        vec![b"before the bulletin".to_vec(), b"for b only".to_vec()]
+    );
 }
 
 #[test]

@@ -64,7 +64,6 @@
 //!            --sample-min M (60)  --late orange|blue (orange)  --dir PATH
 
 use self_auth_dtn::prelude::*;
-use self_auth_dtn::verify::MAX_HISTORY_PER_SOURCE;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1265,6 +1264,7 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
         })
         .collect();
     let mut accepted: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut held_pairs: HashMap<(usize, usize), usize> = HashMap::new();
     let mut held_at_accept = 0usize;
     for (r, rx) in real_rx.iter_mut().enumerate() {
         // (time, 0 = bulletin / 1 = bundle, index); bulletins first on ties.
@@ -1296,7 +1296,6 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
                 ids[s]
             );
             let verdict = rx.accept_at::<Sig>(&bundle, t as u64).expect("accept");
-            assert!(verdict.binding_verified);
             assert_eq!(
                 verdict.is_authorized(),
                 auth_time(r, s) <= t,
@@ -1304,6 +1303,7 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
             );
             if !verdict.is_authorized() {
                 held_at_accept += 1;
+                *held_pairs.entry((r, s)).or_default() += 1;
             }
             *accepted.entry((r, s)).or_default() += 1;
         }
@@ -1496,14 +1496,13 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) {
     // ---- promotion check on the real receivers ---------------------------------
     // Every receiver has now seen every bulletin that reached it in the plan.
     let (mut promoted, mut pairs_ok, mut never) = (0usize, 0usize, 0usize);
-    for (&(r, s), &k) in &accepted {
+    let cap = ReceiverLimits::default().max_held_per_source;
+    for &(r, s) in accepted.keys() {
         if real_rx[r].authorization(&ids[s], &name_of(s)).is_ok() {
-            let p = real_rx[r].promotable_history(&ids[s]).len();
-            assert_eq!(
-                p,
-                k.min(MAX_HISTORY_PER_SOURCE),
-                "held history must promote in full"
-            );
+            // Only bundles accepted before authorization were held.
+            let k = held_pairs.get(&(r, s)).copied().unwrap_or(0);
+            let p = real_rx[r].take_promotable(&ids[s]).len();
+            assert_eq!(p, k.min(cap), "held history must promote in full");
             promoted += p;
             pairs_ok += 1;
         } else {

@@ -731,8 +731,7 @@ fn run(plan: &Plan) {
             let bound =
                 verify_binding::<Sig>(&bundle).expect("binding must verify from the bundle alone");
             assert_eq!(bound.0, ids[job.src]);
-            let verdict = real_rx[rx].accept_at::<Sig>(&bundle, t).expect("accept");
-            assert!(verdict.binding_verified);
+            real_rx[rx].accept_at::<Sig>(&bundle, t).expect("accept");
             o_sa.transmissions = 1;
             o_sa.bytes = tx_cost(&mut seen_pair, rx, job.src);
             let ta = auth_at.get(&(rx, job.src)).copied();

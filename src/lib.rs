@@ -69,8 +69,8 @@ pub mod prelude {
     pub use crate::rng::{CryptoRngCore, SeededRng};
     pub use crate::trust::{Applied, MemberRecord, OwnershipConflict, TrustError, TrustStore};
     pub use crate::verify::{
-        verify_binding, Bcb, Bib, Bundle, Payload, ReceivedPayload, Receiver, SendError, Sender,
-        Verdict,
+        verify_binding, Bcb, Bib, Bundle, Payload, ReceivedPayload, Receiver, ReceiverLimits,
+        SendError, Sender, Verdict,
     };
     pub use crate::wire::{
         adu_kind, decode_bcb, decode_bulletin, decode_bundle, decode_self_auth, encode_bcb,

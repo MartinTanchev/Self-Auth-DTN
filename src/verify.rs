@@ -1,17 +1,26 @@
-//! Sender and receiver endpoints. `Receiver::accept` answers binding
-//! (self-auth, immediate, offline) and authorization (DTKA, whenever the
-//! bulletin lands) separately; a bundle can be bound but not yet
-//! authorized, and history accumulated in that window is authorized
-//! retroactively. Also holds the first-seen key log per source (stale-key
-//! cutoff and fork detection) and bounded per-source
-//! history.
+//! Sender and receiver endpoints.
+//!
+//! `Receiver::accept` answers binding (self-auth, immediate, offline) and
+//! authorization (DTKA, whenever the bulletin lands) separately; a bundle can
+//! be bound but not yet authorized, and is then *held* until a bulletin
+//! authorizes its source retroactively.
+//!
+//! # Receiver state and its bounds
+//!
+//! - Key-log watermarks, two tiers: *full* entries (the whole log: produce
+//!   checkable duplicity evidence) and *light* entries (length and head hash:
+//!   still refuse stale logs and detect forks). Members are never evicted; others
+//!   are demoted, then evicted, least recently used first.
+//! - Held bundles, only from sources not yet authorized, bounded by count and
+//!   bytes per source and by bytes overall. Confidential payloads are held
+//!   *sealed* and decrypted at promotion, so erasing an epoch's key also
+//!   erases what was held under it.
 
 use crate::aead::{self, NONCE_LEN};
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
-use crate::bulletin::Bulletin;
 use crate::crypto::{ctx, SignatureScheme};
-use crate::hash::h;
+use crate::hash::{h, Digest};
 use crate::identity::{InceptionRecord, NodeId};
 use crate::kem::KemScheme;
 use crate::keylog::{validate_material, ChainState, Identity, KeyEvent};
@@ -30,12 +39,11 @@ pub const BCB_NONCE: [u8; NONCE_LEN] = [0u8; NONCE_LEN];
 /// destination's KEM key, plus the sealed payload.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bcb {
-    /// ML-KEM ciphertext encapsulating the one-time payload key.
+    /// KEM ciphertext encapsulating the one-time payload key.
     pub kem_ciphertext: Vec<u8>,
     /// The destination KEM-key epoch this bundle was encapsulated under
     /// (0 = the permanent key). A receiver that has erased this epoch's
-    /// decapsulation key can no longer read the payload: forward secrecy,
-    /// and the reason the secrecy window is floored by bundle lifetime.
+    /// decapsulation key can no longer read the payload.
     pub kem_epoch: u64,
     /// `ciphertext || tag`.
     pub sealed_payload: Vec<u8>,
@@ -47,13 +55,12 @@ pub struct Bcb {
 /// Binding the source identifier stops authorship confusion: without it, an
 /// attacker who captures A's confidential bundle to B can re-sign the same
 /// BCB under its own identifier, and B would decrypt it as coming from the
-/// attacker (sign-and-encrypt's classic gap). With it, the payload opens only
-/// under the identifier that sealed it. Binding the ciphertext stops the
-/// sealed payload being lifted onto another encapsulation; binding the epoch
-/// stops it being presented under a different epoch's key.
+/// attacker. Binding the ciphertext stops the sealed payload being lifted
+/// onto another encapsulation; binding the epoch stops it being presented
+/// under a different epoch's key.
 pub fn bcb_aad(source_id: &NodeId, kem_epoch: u64, kem_ciphertext: &[u8]) -> Vec<u8> {
-    let mut aad = Vec::with_capacity(16 + 32 + 8 + kem_ciphertext.len());
-    aad.extend_from_slice(b"self-auth-dtn bcb");
+    let mut aad = Vec::with_capacity(24 + source_id.len() + 8 + kem_ciphertext.len());
+    aad.extend_from_slice(b"self-auth-dtn/v3/bcb");
     aad.extend_from_slice(source_id);
     aad.extend_from_slice(&kem_epoch.to_be_bytes());
     aad.extend_from_slice(kem_ciphertext);
@@ -61,35 +68,45 @@ pub fn bcb_aad(source_id: &NodeId, kem_epoch: u64, kem_ciphertext: &[u8]) -> Vec
 }
 
 /// The payload: either in the clear, or sealed under a per-bundle key.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Payload {
     Plain(Vec<u8>),
     Confidential(Bcb),
 }
 
+impl Payload {
+    fn size(&self) -> usize {
+        match self {
+            Payload::Plain(p) => p.len(),
+            Payload::Confidential(b) => b.kem_ciphertext.len() + b.sealed_payload.len() + 16,
+        }
+    }
+}
+
 /// A Block Integrity Block: a signature over the protected bytes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bib {
     pub signature: Vec<u8>,
 }
 
 /// A bundle, reduced to the parts this prototype reasons about.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
     /// The self-certifying identifier of the source.
     pub source_id: NodeId,
     /// How the source was named on the wire. See [`crate::naming`].
     pub name: SourceName,
+    /// The self-auth block: the identity material.
     pub self_auth: SelfAuthBlock,
     pub payload: Payload,
     pub bib: Bib,
 }
 
 impl Bundle {
-    /// The bytes the BIB covers: the algorithm suite, the source identifier,
+    /// The digest the BIB signs: the algorithm suite, the source identifier,
     /// the claimed name, and a digest of the payload as it appears on the
-    /// wire. The suite is bound so a bundle made under one suite never
-    /// verifies under another.
+    /// wire. The suite is bound so a bundle made under one
+    /// suite never verifies under another.
     pub fn protected_bytes(&self, suite: u64) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&suite.to_be_bytes());
@@ -117,6 +134,20 @@ impl Bundle {
     }
 }
 
+fn check_ipn(name: &SourceName, inception: &InceptionRecord) -> Result<(), VerifyError> {
+    // If the inception record committed to an ipn number, the bundle may not
+    // claim a different one. Entitlement to the number is still the bulletin's
+    // call; this only makes the *claim* non-equivocable.
+    if let SourceName::Ipn(claimed) = name {
+        if let Some(committed) = inception.committed_ipn() {
+            if *claimed != committed {
+                return Err(VerifyError::IpnCommitmentMismatch);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify a bundle's binding. The whole offline check, needing nothing
 /// external.
 pub fn verify_binding<S: SignatureScheme>(
@@ -125,17 +156,7 @@ pub fn verify_binding<S: SignatureScheme>(
     // Walks the chain and checks the presented operational key against the
     // newest commitment.
     let state = validate_material::<S>(&bundle.self_auth, &bundle.source_id)?;
-    // If the inception record committed to an ipn number, the bundle may not
-    // claim a different one. Entitlement to the number is still the bulletin's
-    // call; this only makes the *claim* non-equivocable, so two identities
-    // claiming one number are distinguishable already in the window.
-    if let SourceName::Ipn(claimed) = &bundle.name {
-        if let Some(committed) = bundle.self_auth.inception.committed_ipn() {
-            if *claimed != committed {
-                return Err(VerifyError::IpnCommitmentMismatch);
-            }
-        }
-    }
+    check_ipn(&bundle.name, &bundle.self_auth.inception)?;
     if !S::verify(
         &bundle.self_auth.current_public_key,
         ctx::BIB,
@@ -237,22 +258,21 @@ pub enum ReceivedPayload {
     /// Confidential, and this receiver decrypted it.
     Decrypted(Vec<u8>),
     /// Confidential, but this receiver could not decrypt it: not addressed to
-    /// us, or the ciphertext failed authentication.
+    /// us, an erased epoch, or the ciphertext failed authentication.
     Undecryptable,
 }
 
 /// The two verdicts, reported separately.
 #[derive(Clone, Debug)]
 pub struct Verdict {
-    /// Proven from the bundle alone.
+    /// Proven from the bundle.
     pub node_id: NodeId,
-    /// Always true if the bundle was accepted at all.
-    pub binding_verified: bool,
-    /// `Ok` once a bulletin has vouched for this identifier; `Err` in the window
-    /// before, or if it has been revoked.
+    /// `Ok` once a bulletin has vouched for this identifier; `Err` in the
+    /// window before, or if it has been revoked.
     pub authorization: Result<MemberRecord, TrustError>,
-    /// How many bundles from this source we have now accumulated.
-    pub accumulated: usize,
+    /// How many bundles from this source are now held awaiting authorization
+    /// (0 when the source is authorized: its bundles are not held).
+    pub held: usize,
     /// What became of the payload.
     pub payload: ReceivedPayload,
 }
@@ -264,72 +284,129 @@ impl Verdict {
     }
 }
 
-/// Receipt stamp for bundles accepted without a clock ([`Receiver::accept`]).
-/// It sorts after every real time, so a revocation always excludes such
-/// bundles from promotion.
-pub const UNKNOWN_RECEIPT_TIME: u64 = u64::MAX;
-
-/// Maximum identifiers tracked (accumulation plus key log) before eviction.
-/// Bounds memory against identifier-minting floods; see the note in `accept`.
-pub const MAX_SOURCES: usize = 4096;
-
-/// Maximum bundles retained per source; oldest are dropped beyond this.
-pub const MAX_HISTORY_PER_SOURCE: usize = 1024;
-
-/// One accumulated bundle: when this receiver took it in (its own clock, the
-/// one timestamp a key thief cannot backdate) and the payload, if readable.
-#[derive(Clone, Debug)]
-struct HistoryEntry {
-    received_at: u64,
-    payload: Option<Vec<u8>>,
+/// Bounds on receiver state. Every one is a memory lever for anyone who can
+/// mint identifiers, which is anyone.
+#[derive(Clone, Copy, Debug)]
+pub struct ReceiverLimits {
+    /// Key-log watermarks (full and light). Beyond it, the least recently
+    /// used non-member is evicted.
+    pub max_watermarks: usize,
+    /// Full key-log entries. Beyond it, the least recently used non-member
+    /// is demoted to a light watermark. Members are always kept in full.
+    pub max_full_logs: usize,
+    /// Held bundles per source (oldest dropped).
+    pub max_held_per_source: usize,
+    /// Held bytes per source (oldest dropped).
+    pub max_held_bytes_per_source: usize,
+    /// Held bytes overall (globally oldest dropped).
+    pub max_held_bytes: usize,
 }
 
-/// A node that receives bundles and bulletins, in any order.
-pub struct Receiver<K: KemScheme> {
-    trust: TrustStore,
-    /// Our own decapsulation keys, by epoch start (0 = permanent). Erasing an
-    /// epoch's key (see [`Receiver::erase_epochs_before`]) makes recorded
-    /// traffic from that epoch permanently unreadable, even to us.
-    epoch_keys: BTreeMap<u64, K::DecapKey>,
-    /// Per-source history of accepted-but-unauthorized bundles.
-    accumulated: BTreeMap<NodeId, VecDeque<HistoryEntry>>,
-    /// The key log this receiver first saw per identifier, extended only by
-    /// logs that agree with it. Refusing strict prefixes closes the stale-key
-    /// replay window once a rotation has reached us; refusing conflicts
-    /// detects forks. Stored in full: fork evidence needs the path from the
-    /// inception record to the fork point.
-    key_logs: BTreeMap<NodeId, SeenLog>,
-    /// First fork seen per identifier, kept as checkable evidence.
-    duplicity: BTreeMap<NodeId, DuplicityEvidence>,
+impl Default for ReceiverLimits {
+    fn default() -> Self {
+        ReceiverLimits {
+            max_watermarks: 16_384,
+            max_full_logs: 512,
+            max_held_per_source: 1024,
+            max_held_bytes_per_source: 8 << 20,
+            max_held_bytes: 64 << 20,
+        }
+    }
 }
+
+/// Bytes charged per held bundle on top of its payload: the bookkeeping.
+const HELD_ENTRY_OVERHEAD: usize = 128;
 
 /// What a receiver keeps of an identifier's key log.
 #[derive(Clone, Debug)]
 struct SeenLog {
+    len: u32,
+    head: Digest,
+    last_used: u64,
+    full: Option<Box<KnownLog>>,
+}
+
+#[derive(Clone, Debug)]
+struct KnownLog {
     inception: InceptionRecord,
     inception_sig: Vec<u8>,
     events: Vec<KeyEvent>,
 }
 
+/// How a presented log relates to the one a receiver holds.
+enum LogCheck {
+    New,
+    Same,
+    Extends,
+    Stale,
+    Fork(Option<Box<DuplicityEvidence>>),
+}
+
+#[derive(Clone, Debug)]
+enum HeldPayload {
+    Plain(Vec<u8>),
+    Sealed(Bcb),
+}
+
+/// One held bundle: when this receiver took it in (its own clock, the one
+/// timestamp a key thief cannot backdate), how the source was named, and the
+/// payload as it arrived.
+#[derive(Clone, Debug)]
+struct Held {
+    received_at: Option<u64>,
+    name: SourceName,
+    payload: HeldPayload,
+    size: usize,
+    seq: u64,
+}
+
+/// A node that receives bundles and bulletins, in any order.
+pub struct Receiver<K: KemScheme> {
+    trust: TrustStore,
+    limits: ReceiverLimits,
+    /// Our own decapsulation keys, by epoch start (0 = permanent).
+    epoch_keys: BTreeMap<u64, K::DecapKey>,
+    logs: BTreeMap<NodeId, SeenLog>,
+    full_logs: usize,
+    /// Every watermark by last use, and the full ones, for O(log n) eviction.
+    lru: BTreeMap<u64, NodeId>,
+    lru_full: BTreeMap<u64, NodeId>,
+    held: BTreeMap<NodeId, VecDeque<Held>>,
+    /// Every held bundle by arrival, for O(log n) global eviction.
+    held_order: BTreeMap<u64, NodeId>,
+    held_bytes: usize,
+    /// Forks seen per identifier: evidence where the full log was held.
+    forks: BTreeMap<NodeId, Option<Box<DuplicityEvidence>>>,
+    tick: u64,
+}
+
 impl<K: KemScheme> Receiver<K> {
     pub fn new(trust: TrustStore, decap_key: K::DecapKey) -> Self {
+        Self::with_limits(trust, decap_key, ReceiverLimits::default())
+    }
+
+    pub fn with_limits(trust: TrustStore, decap_key: K::DecapKey, limits: ReceiverLimits) -> Self {
         let mut epoch_keys = BTreeMap::new();
         epoch_keys.insert(0, decap_key);
         Receiver {
             trust,
+            limits,
             epoch_keys,
-            accumulated: BTreeMap::new(),
-            key_logs: BTreeMap::new(),
-            duplicity: BTreeMap::new(),
+            logs: BTreeMap::new(),
+            full_logs: 0,
+            lru: BTreeMap::new(),
+            lru_full: BTreeMap::new(),
+            held: BTreeMap::new(),
+            held_order: BTreeMap::new(),
+            held_bytes: 0,
+            forks: BTreeMap::new(),
+            tick: 0,
         }
     }
 
     /// Hold the decapsulation key for one KEM epoch (announced to peers via a
-    /// membership bulletin with the same epoch start).
-    ///
-    /// Re-keying an epoch destroys the key it replaces: an old decapsulation
-    /// key that merely fell out of the map would still sit in memory, which
-    /// is what epoch erasure exists to prevent.
+    /// membership bulletin with the same epoch start). Re-keying an epoch
+    /// destroys the key it replaces.
     pub fn add_epoch_key(&mut self, epoch: u64, decap_key: K::DecapKey) {
         if let Some(mut old) = self.epoch_keys.insert(epoch, decap_key) {
             K::destroy(&mut old);
@@ -338,10 +415,10 @@ impl<K: KemScheme> Receiver<K> {
 
     /// Erase every decapsulation key for epochs starting before `cutoff`,
     /// destroying the key material. Bundles sealed to an erased epoch become
-    /// permanently unreadable, which is the forward-secrecy guarantee, and
-    /// also the bound: erase no earlier than one maximum bundle lifetime
-    /// after an epoch closes, or bundles still in flight outlive their key.
-    /// Erasure is only real if it also reaches ground-held state.
+    /// permanently unreadable, including the ones this receiver is holding
+    /// (they are held sealed). Erase no earlier than one maximum bundle
+    /// lifetime after an epoch closes, or bundles still in flight outlive
+    /// their key.
     pub fn erase_epochs_before(&mut self, cutoff: u64) -> usize {
         let keep = self.epoch_keys.split_off(&cutoff);
         let mut erased = core::mem::replace(&mut self.epoch_keys, keep);
@@ -356,13 +433,10 @@ impl<K: KemScheme> Receiver<K> {
         &self.trust
     }
 
-    /// Apply a bulletin whenever it arrives, without a clock. A re-admission
-    /// applied this way marks everything held from the revocation's onset
-    /// onward as suspect for good; use [`Receiver::apply_bulletin_at`] to
-    /// close that span at the moment of re-admission.
+    /// Apply a bulletin whenever it arrives, without a clock.
     pub fn apply_bulletin<S: SignatureScheme>(
         &mut self,
-        b: &Bulletin,
+        b: &crate::bulletin::Bulletin,
     ) -> Result<Applied, TrustError> {
         self.trust.apply::<S>(b)
     }
@@ -371,223 +445,432 @@ impl<K: KemScheme> Receiver<K> {
     /// same clock as [`Receiver::accept_at`]).
     pub fn apply_bulletin_at<S: SignatureScheme>(
         &mut self,
-        b: &Bulletin,
+        b: &crate::bulletin::Bulletin,
         now: u64,
     ) -> Result<Applied, TrustError> {
         self.trust.apply_at::<S>(b, now)
     }
 
-    /// Accept a bundle with no clock. Entries are stamped
-    /// [`UNKNOWN_RECEIPT_TIME`], which fails safe: any revocation of the
-    /// source, and any suspect span from a lifted one, excludes them from
-    /// promotion, since they cannot be shown to predate the compromise.
-    /// Prefer [`Receiver::accept_at`] wherever a clock exists.
+    /// Accept a bundle with no clock. Held entries get no receipt time, which
+    /// fails safe: any revocation of the source, and any suspect span from a
+    /// lifted one, excludes them from promotion.
     pub fn accept<S: SignatureScheme>(&mut self, bundle: &Bundle) -> Result<Verdict, VerifyError> {
-        self.accept_at::<S>(bundle, UNKNOWN_RECEIPT_TIME)
+        self.accept_clock::<S>(bundle, None)
     }
 
-    /// Accept a bundle at local time `now` (seconds, deployment epoch). Fails
-    /// only if binding fails; a bound-but-unauthorized bundle is accumulated
-    /// for later retroactive authorization, stamped with *this receiver's*
-    /// receipt time. Promotion decisions key on that stamp, never on the
-    /// sender's creation timestamp, which a stolen key can backdate.
+    /// Accept a bundle at local time `now` (seconds, deployment epoch).
     pub fn accept_at<S: SignatureScheme>(
         &mut self,
         bundle: &Bundle,
         now: u64,
     ) -> Result<Verdict, VerifyError> {
-        let (node_id, _) = verify_binding::<S>(bundle)?;
+        self.accept_clock::<S>(bundle, Some(now))
+    }
 
-        // The presented log must agree with the one first seen here. Both
-        // are valid hash chains, so it suffices to compare our newest event
-        // with the presented event at the same position. A conflict is a
-        // fork: an establishment key signed twice. Keep the first-seen log
-        // and the evidence. A shorter log is stale (a thief holding a
-        // since-rotated-away operational key carries only the old log), and
-        // is refused whether or not it also diverges.
-        let presented = &bundle.self_auth.rotations;
-        let mut extends = true;
-        if let Some(seen) = self.key_logs.get(&node_id) {
+    fn touch(&mut self) -> u64 {
+        self.tick += 1;
+        self.tick
+    }
+
+    /// Compare a validated presented log with the one held for `node_id`.
+    fn check_log(&self, node_id: &NodeId, m: &SelfAuthBlock, state: &ChainState) -> LogCheck {
+        let seen = match self.logs.get(node_id) {
+            Some(s) => s,
+            None => return LogCheck::New,
+        };
+        if let Some(full) = &seen.full {
             // Agreement event by event over the common prefix. The first
             // disagreement is the fork point; both events there name the same
             // prior event, so the prefix before it ties them to the
             // identifier.
-            for (k, (theirs, ours)) in presented.iter().zip(seen.events.iter()).enumerate() {
-                if theirs.body() != ours.body() {
-                    let evidence = DuplicityEvidence {
-                        node_id,
-                        inception: seen.inception.clone(),
-                        inception_sig: seen.inception_sig.clone(),
-                        prefix: seen.events[..k].to_vec(),
-                        first_seen: ours.clone(),
-                        conflicting: theirs.clone(),
-                    };
-                    self.duplicity.entry(node_id).or_insert(evidence);
-                    return Err(VerifyError::Duplicity);
+            let common = core::cmp::min(state.len, seen.len) as usize;
+            for k in 0..common {
+                if m.rotations[k].body() != full.events[k].body() {
+                    return LogCheck::Fork(Some(Box::new(DuplicityEvidence {
+                        node_id: *node_id,
+                        inception: full.inception.clone(),
+                        inception_sig: full.inception_sig.clone(),
+                        prefix: full.events[..k].to_vec(),
+                        first_seen: full.events[k].clone(),
+                        conflicting: m.rotations[k].clone(),
+                    })));
                 }
             }
-            if presented.len() < seen.events.len() {
-                return Err(VerifyError::StaleKeyLog);
+        } else if state.len >= seen.len {
+            // Light watermark: the presented log must pass through our head.
+            let at = if seen.len == 0 {
+                *node_id
+            } else {
+                m.rotations[seen.len as usize - 1].hash()
+            };
+            if at != seen.head {
+                return LogCheck::Fork(None);
             }
-            extends = presented.len() > seen.events.len();
         }
+        if state.len < seen.len {
+            LogCheck::Stale
+        } else if state.len == seen.len {
+            LogCheck::Same
+        } else {
+            LogCheck::Extends
+        }
+    }
 
-        // Cap tracked state: identifiers are free to mint, so evict when full.
-        // Eviction picks the *unrecognised* source with the least history:
-        // identifiers the trust store knows are pinned, so a flood of minted
-        // identities cannot evict a chosen victim's watermark and reopen the
-        // stale-log window against it. Only if every tracked source is a
-        // member (bounded by bulletin count, so effectively never at
-        // MAX_SOURCES) does eviction fall back to least-history overall.
-        if !self.accumulated.contains_key(&node_id) && self.accumulated.len() >= MAX_SOURCES {
-            let victim = self
-                .accumulated
-                .iter()
-                .filter(|(k, _)| !self.trust.is_member(k))
-                .min_by_key(|(_, v)| v.len())
-                .map(|(k, _)| *k)
-                .or_else(|| {
-                    self.accumulated
-                        .iter()
-                        .min_by_key(|(_, v)| v.len())
-                        .map(|(k, _)| *k)
-                });
-            if let Some(victim) = victim {
-                self.accumulated.remove(&victim);
-                if !self.trust.is_member(&victim) {
-                    self.key_logs.remove(&victim);
-                    self.duplicity.remove(&victim);
+    fn accept_clock<S: SignatureScheme>(
+        &mut self,
+        bundle: &Bundle,
+        now: Option<u64>,
+    ) -> Result<Verdict, VerifyError> {
+        let node_id = bundle.source_id;
+        let m = &bundle.self_auth;
+        let state = validate_material::<S>(m, &node_id)?;
+        check_ipn(&bundle.name, &m.inception)?;
+        match self.check_log(&node_id, m, &state) {
+            LogCheck::Stale => return Err(VerifyError::StaleKeyLog),
+            LogCheck::Fork(evidence) => {
+                // Keep the first evidence; fill it in if the first sighting
+                // came through a light watermark.
+                let slot = self.forks.entry(node_id).or_insert(None);
+                if slot.is_none() {
+                    *slot = evidence;
                 }
+                return Err(VerifyError::Duplicity);
             }
-        }
-        if extends {
-            self.key_logs.insert(
-                node_id,
-                SeenLog {
-                    inception: bundle.self_auth.inception.clone(),
-                    inception_sig: bundle.self_auth.inception_sig.clone(),
-                    events: presented.clone(),
-                },
-            );
-        }
-
-        let payload = match &bundle.payload {
-            Payload::Plain(p) => ReceivedPayload::Plain(p.clone()),
-            Payload::Confidential(bcb) => {
-                match self
-                    .epoch_keys
-                    .get(&bcb.kem_epoch)
-                    .and_then(|dk| K::decapsulate(dk, &bcb.kem_ciphertext))
-                {
-                    Some(mut shared) => {
-                        let aad = bcb_aad(&bundle.source_id, bcb.kem_epoch, &bcb.kem_ciphertext);
-                        let outcome =
-                            match aead::open(&shared, &BCB_NONCE, &aad, &bcb.sealed_payload) {
-                                Ok(pt) => ReceivedPayload::Decrypted(pt),
-                                Err(_) => ReceivedPayload::Undecryptable,
-                            };
-                        crate::wipe::wipe(&mut shared);
-                        outcome
-                    }
-                    None => ReceivedPayload::Undecryptable,
+            check => {
+                if !S::verify(
+                    &m.current_public_key,
+                    ctx::BIB,
+                    &bundle.protected_bytes(S::SUITE),
+                    &bundle.bib.signature,
+                ) {
+                    return Err(VerifyError::BibSignature);
                 }
+                self.store_log(node_id, m, &state, &check);
             }
-        };
-
-        let history_payload = match &payload {
-            ReceivedPayload::Plain(p) | ReceivedPayload::Decrypted(p) => Some(p.clone()),
-            ReceivedPayload::Undecryptable => None,
-        };
-
-        let entry = self.accumulated.entry(node_id).or_default();
-        if entry.len() >= MAX_HISTORY_PER_SOURCE {
-            entry.pop_front();
         }
-        entry.push_back(HistoryEntry {
-            received_at: now,
-            payload: history_payload,
-        });
-        let count = entry.len();
 
+        // Bound. Decrypt for the caller; hold (sealed) if not authorized.
+        let payload = self.open_payload(&node_id, &bundle.payload);
         let authorization = self
             .trust
-            .authorize_at(&node_id, &bundle.name, now)
+            .authorize_clock(&node_id, &bundle.name, now)
             .cloned();
-
+        let held = if authorization.is_err() {
+            self.hold(node_id, bundle, now)
+        } else {
+            0
+        };
         Ok(Verdict {
             node_id,
-            binding_verified: true,
             authorization,
-            accumulated: count,
+            held,
             payload,
         })
     }
 
-    /// Readable payloads accumulated from a source, oldest first. Bundles whose
-    /// payload could not be read are counted in the history but omitted here.
-    /// This is the raw record; promotion decisions go through
-    /// [`Receiver::promotable_history`].
-    pub fn history(&self, node_id: &NodeId) -> Vec<&[u8]> {
-        self.accumulated
+    fn open_payload(&self, source: &NodeId, payload: &Payload) -> ReceivedPayload {
+        match payload {
+            Payload::Plain(p) => ReceivedPayload::Plain(p.clone()),
+            Payload::Confidential(bcb) => match self.open_bcb(source, bcb) {
+                Some(pt) => ReceivedPayload::Decrypted(pt),
+                None => ReceivedPayload::Undecryptable,
+            },
+        }
+    }
+
+    fn open_bcb(&self, source: &NodeId, bcb: &Bcb) -> Option<Vec<u8>> {
+        let dk = self.epoch_keys.get(&bcb.kem_epoch)?;
+        let mut shared = K::decapsulate(dk, &bcb.kem_ciphertext)?;
+        let aad = bcb_aad(source, bcb.kem_epoch, &bcb.kem_ciphertext);
+        let out = aead::open(&shared, &BCB_NONCE, &aad, &bcb.sealed_payload).ok();
+        crate::wipe::wipe(&mut shared);
+        out
+    }
+
+    fn store_log(&mut self, node_id: NodeId, m: &SelfAuthBlock, state: &ChainState, c: &LogCheck) {
+        let full = Some(Box::new(KnownLog {
+            inception: m.inception.clone(),
+            inception_sig: m.inception_sig.clone(),
+            events: m.rotations.clone(),
+        }));
+        match c {
+            LogCheck::New => {
+                self.evict_watermarks();
+                let t = self.touch();
+                self.logs.insert(
+                    node_id,
+                    SeenLog {
+                        len: state.len,
+                        head: state.head,
+                        last_used: t,
+                        full,
+                    },
+                );
+                self.lru.insert(t, node_id);
+                self.lru_full.insert(t, node_id);
+                self.full_logs += 1;
+            }
+            LogCheck::Extends | LogCheck::Same => {
+                let t = self.touch();
+                if let Some(s) = self.logs.get_mut(&node_id) {
+                    self.lru.remove(&s.last_used);
+                    if s.full.is_some() {
+                        self.lru_full.remove(&s.last_used);
+                    } else {
+                        self.full_logs += 1;
+                    }
+                    s.len = state.len;
+                    s.head = state.head;
+                    s.last_used = t;
+                    s.full = full;
+                    self.lru.insert(t, node_id);
+                    self.lru_full.insert(t, node_id);
+                }
+            }
+            LogCheck::Stale | LogCheck::Fork(_) => {}
+        }
+        self.demote_full_logs();
+    }
+
+    /// Keep at most `max_full_logs` full entries: demote the least recently
+    /// used non-member to a light watermark. Cost: O(log n) plus the members
+    /// skipped on the way.
+    fn demote_full_logs(&mut self) {
+        while self.full_logs > self.limits.max_full_logs {
+            let victim = self
+                .lru_full
+                .iter()
+                .find(|(_, id)| !self.trust.is_member(id))
+                .map(|(t, id)| (*t, *id));
+            match victim {
+                Some((t, id)) => {
+                    self.lru_full.remove(&t);
+                    if let Some(s) = self.logs.get_mut(&id) {
+                        s.full = None;
+                    }
+                    self.full_logs -= 1;
+                }
+                None => break, // every full entry is a member: keep them
+            }
+        }
+    }
+
+    /// Make room for one more watermark: evict the least recently used
+    /// non-member. Members are never evicted, so a flood of minted
+    /// identifiers cannot reopen the stale-log window against a member.
+    fn evict_watermarks(&mut self) {
+        while self.logs.len() >= self.limits.max_watermarks {
+            let victim = self
+                .lru
+                .iter()
+                .find(|(_, id)| !self.trust.is_member(id))
+                .map(|(t, id)| (*t, *id));
+            match victim {
+                Some((t, id)) => {
+                    self.lru.remove(&t);
+                    if let Some(s) = self.logs.remove(&id) {
+                        if s.full.is_some() {
+                            self.lru_full.remove(&t);
+                            self.full_logs -= 1;
+                        }
+                    }
+                    self.forks.remove(&id);
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn hold(&mut self, node_id: NodeId, bundle: &Bundle, now: Option<u64>) -> usize {
+        let payload = match &bundle.payload {
+            Payload::Plain(p) => HeldPayload::Plain(p.clone()),
+            Payload::Confidential(b) => HeldPayload::Sealed(b.clone()),
+        };
+        // Budget the bookkeeping too, so a flood of tiny payloads is bounded.
+        let size = bundle.payload.size() + HELD_ENTRY_OVERHEAD;
+        let limits = self.limits;
+        if size > limits.max_held_bytes_per_source || size > limits.max_held_bytes {
+            return self.held(&node_id);
+        }
+        let seq = self.touch();
+        let q = self.held.entry(node_id).or_default();
+        let mut source_bytes: usize = q.iter().map(|e| e.size).sum();
+        while !q.is_empty()
+            && (q.len() >= limits.max_held_per_source
+                || source_bytes + size > limits.max_held_bytes_per_source)
+        {
+            if let Some(old) = q.pop_front() {
+                source_bytes -= old.size;
+                self.held_bytes -= old.size;
+                self.held_order.remove(&old.seq);
+            }
+        }
+        q.push_back(Held {
+            received_at: now,
+            name: bundle.name.clone(),
+            payload,
+            size,
+            seq,
+        });
+        self.held_bytes += size;
+        self.held_order.insert(seq, node_id);
+        // Global budget: drop the globally oldest held bundles. Each source's
+        // queue is in arrival order, so the oldest overall is some queue's
+        // front.
+        while self.held_bytes > limits.max_held_bytes {
+            let (oldest, k) = match self.held_order.iter().next() {
+                Some((s, k)) => (*s, *k),
+                None => break,
+            };
+            self.held_order.remove(&oldest);
+            let mut empty = false;
+            if let Some(q) = self.held.get_mut(&k) {
+                if let Some(e) = q.pop_front() {
+                    debug_assert_eq!(e.seq, oldest);
+                    self.held_bytes -= e.size;
+                }
+                empty = q.is_empty();
+            }
+            if empty {
+                self.held.remove(&k);
+            }
+        }
+        self.held(&node_id)
+    }
+
+    /// Whether a held entry passes the receipt-time rules.
+    fn passes(&self, node_id: &NodeId, e: &Held) -> bool {
+        let revoked_since = self.trust.revocation_effective_at(node_id);
+        if revoked_since == Some(0) {
+            return false;
+        }
+        let spans = self.trust.suspect_spans(node_id);
+        match e.received_at {
+            None => revoked_since.is_none() && spans.is_empty(),
+            Some(t) => {
+                revoked_since.map(|eff| t < eff).unwrap_or(true)
+                    && !spans
+                        .iter()
+                        .any(|&(onset, cleared)| onset <= t && t < cleared)
+            }
+        }
+    }
+
+    /// Whether held bundles from `node_id` can be promoted at all: the
+    /// identifier has a membership record (current or revoked) and is not
+    /// contested.
+    fn promotion_open(&self, node_id: &NodeId) -> bool {
+        self.trust.is_member(node_id) && !self.trust.is_contested(node_id)
+    }
+
+    fn ipn_ok(&self, node_id: &NodeId, name: &SourceName) -> bool {
+        match (name.ipn(), self.trust.record(node_id)) {
+            (None, _) => true,
+            (Some(n), Some(rec)) => rec.ipn == Some(n),
+            (Some(_), None) => false,
+        }
+    }
+
+    fn readable(&self, node_id: &NodeId, e: &Held) -> Option<Vec<u8>> {
+        match &e.payload {
+            HeldPayload::Plain(p) => Some(p.clone()),
+            HeldPayload::Sealed(b) => self.open_bcb(node_id, b),
+        }
+    }
+
+    /// Readable held payloads from a source, oldest first, without the
+    /// promotion rules. Sealed payloads whose epoch key is gone are omitted.
+    pub fn history(&self, node_id: &NodeId) -> Vec<Vec<u8>> {
+        self.held
             .get(node_id)
-            .map(|q| q.iter().filter_map(|e| e.payload.as_deref()).collect())
+            .map(|q| q.iter().filter_map(|e| self.readable(node_id, e)).collect())
             .unwrap_or_default()
     }
 
-    /// The accumulated payloads that survive the receipt-time rule, oldest
-    /// first. For a revoked source, only bundles *received* before the
-    /// revocation's effective time remain; a revocation with unknown onset
-    /// (`effective_at == 0`) voids the history entirely, the conservative
-    /// default. Whether revoked or not, bundles received inside a suspect span
-    /// left by an earlier, lifted revocation never return (re-admission ends
-    /// the revocation, not the suspicion), and bundles with an unknown receipt
-    /// time are excluded by either. The comparison uses this receiver's own
-    /// receipt stamps: a thief can backdate a bundle's creation timestamp, not
-    /// our clock.
-    pub fn promotable_history(&self, node_id: &NodeId) -> Vec<&[u8]> {
-        let revoked_since = self.trust.revocation_effective_at(node_id);
-        if revoked_since == Some(0) {
+    /// The held payloads that would be promoted now, oldest first, without
+    /// removing them. See [`Receiver::take_promotable`].
+    pub fn promotable_history(&self, node_id: &NodeId) -> Vec<Vec<u8>> {
+        if !self.promotion_open(node_id) {
             return Vec::new();
         }
-        let spans = self.trust.suspect_spans(node_id);
-        let suspect = |t: u64| {
-            spans
-                .iter()
-                .any(|&(onset, cleared)| t == UNKNOWN_RECEIPT_TIME || (onset <= t && t < cleared))
-        };
-        self.accumulated
+        self.held
             .get(node_id)
             .map(|q| {
                 q.iter()
-                    .filter(|e| match revoked_since {
-                        Some(eff) => e.received_at < eff,
-                        None => true,
-                    })
-                    .filter(|e| !suspect(e.received_at))
-                    .filter_map(|e| e.payload.as_deref())
+                    .filter(|e| self.passes(node_id, e) && self.ipn_ok(node_id, &e.name))
+                    .filter_map(|e| self.readable(node_id, e))
                     .collect()
             })
             .unwrap_or_default()
     }
 
-    /// Number of bundles accumulated from a source.
-    pub fn accumulated(&self, node_id: &NodeId) -> usize {
-        self.accumulated.get(node_id).map(|v| v.len()).unwrap_or(0)
+    /// Promote: remove and return the held payloads from `node_id` that pass
+    /// the receipt-time rules, oldest first, now that a bulletin vouches for
+    /// it. Held bundles that fail the rules are dropped with them (a
+    /// revocation's exclusion is permanent, see [`TrustStore::suspect_spans`]),
+    /// as are sealed ones whose epoch key has been erased. Before any
+    /// membership record exists, nothing is promoted and everything stays.
+    ///
+    /// For a revoked member, only bundles *received* before the revocation's
+    /// stated onset are promoted; an unknown onset promotes nothing.
+    pub fn take_promotable(&mut self, node_id: &NodeId) -> Vec<Vec<u8>> {
+        if !self.promotion_open(node_id) {
+            return Vec::new();
+        }
+        let q = match self.held.remove(node_id) {
+            Some(q) => q,
+            None => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for e in q.iter() {
+            self.held_bytes -= e.size;
+            self.held_order.remove(&e.seq);
+            if self.passes(node_id, e) && self.ipn_ok(node_id, &e.name) {
+                if let Some(p) = self.readable(node_id, e) {
+                    out.push(p);
+                }
+            }
+        }
+        out
+    }
+
+    /// Number of bundles held from a source.
+    pub fn held(&self, node_id: &NodeId) -> usize {
+        self.held.get(node_id).map(|v| v.len()).unwrap_or(0)
+    }
+
+    /// Bytes held overall.
+    pub fn held_bytes(&self) -> usize {
+        self.held_bytes
     }
 
     /// Length of the key log this receiver holds for an identifier, if any.
     pub fn watermark(&self, node_id: &NodeId) -> Option<u32> {
-        self.key_logs.get(node_id).map(|l| l.events.len() as u32)
+        self.logs.get(node_id).map(|l| l.len)
     }
 
-    /// Evidence of a fork in an identifier's key log, if this receiver has
-    /// seen one.
+    /// Whether this receiver holds an identifier's key log in full (can produce
+    /// checkable duplicity evidence for it).
+    pub fn holds_full_log(&self, node_id: &NodeId) -> bool {
+        self.logs
+            .get(node_id)
+            .map(|l| l.full.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Checkable evidence of a fork in an identifier's key log, if this
+    /// receiver saw one while holding the log in full.
     pub fn duplicity(&self, node_id: &NodeId) -> Option<&DuplicityEvidence> {
-        self.duplicity.get(node_id)
+        self.forks.get(node_id).and_then(|e| e.as_deref())
     }
 
-    /// Current authorization state for a source, without a clock: membership
-    /// expiry is not checked (see [`TrustStore::authorize`]).
+    /// Whether this receiver has seen a fork in an identifier's key log
+    /// (with or without evidence).
+    pub fn is_forked(&self, node_id: &NodeId) -> bool {
+        self.forks.contains_key(node_id)
+    }
+
+    /// Current authorization state for a source, ignoring membership expiry.
     pub fn authorization(
         &self,
         node_id: &NodeId,

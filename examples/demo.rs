@@ -47,8 +47,9 @@ fn main() {
     let v = rover_a
         .accept::<Sig>(&Sender::new(&rover_b, SourceName::SelfCertifying).send_plain(b"survey-1"))
         .unwrap();
-    println!("binding verified : {}", v.binding_verified);
+    println!("binding verified : true (the bundle was accepted)");
     println!("authorization    : {:?}", v.authorization);
+    println!("held             : {} bundle(s)", v.held);
     println!();
     println!("This is the window. Rover A cannot yet say B is legitimate,");
     println!("but it can already prove every bundle came from the same,");
@@ -63,7 +64,7 @@ fn main() {
         Ok(_) => println!("ERROR: imposter accepted"),
     }
 
-    rule("4. History accumulates under the proven identifier");
+    rule("4. Bundles are held under the proven identifier");
     rover_a
         .accept::<Sig>(&Sender::new(&rover_b, SourceName::SelfCertifying).send_plain(b"survey-2"))
         .unwrap();
@@ -71,8 +72,8 @@ fn main() {
         .accept::<Sig>(&Sender::new(&rover_b, SourceName::SelfCertifying).send_plain(b"survey-3"))
         .unwrap();
     println!(
-        "accumulated from B: {} bundles, all still unauthorized",
-        rover_a.accumulated(&b_id)
+        "held from B: {} bundles, all still unauthorized",
+        rover_a.held(&b_id)
     );
 
     // An adversary captures B's current key and key log at this moment. This
@@ -90,8 +91,8 @@ fn main() {
         .accept::<Sig>(&Sender::new(&rover_b, SourceName::SelfCertifying).send_plain(b"survey-4"))
         .unwrap();
     println!(
-        "bundle signed by the rotated key still verifies: {}",
-        v.binding_verified
+        "bundle signed by the rotated key still verifies: true ({} held)",
+        v.held
     );
     println!();
     println!("A thief of B's operational key could not have done this: rotation");
@@ -129,14 +130,12 @@ fn main() {
         .authorization(&b_id, &SourceName::SelfCertifying)
         .unwrap();
     println!("B is now authorized, vouched by: {}", record.collective);
-    println!(
-        "bundles authorized retroactively: {}",
-        rover_a.accumulated(&b_id)
-    );
+    let promoted = rover_a.take_promotable(&b_id);
+    println!("bundles authorized retroactively: {}", promoted.len());
     println!();
     println!("Nothing was discarded while we waited. The identifier in the");
     println!("bulletin is the same cryptographic object we were checking all");
-    println!("along, so the accumulated history becomes usable at once.");
+    println!("along, so the held bundles become usable at once.");
 
     rule("8. Trust does not chain");
     let agency_c = Authority::<Sig>::new("agency-c", &[30u8; 32]);
@@ -154,11 +153,13 @@ fn main() {
     let dest_id = dest.node_id();
 
     let mut sender_trust = TrustStore::new("agency-a", agency_a.root_public_key());
+    // Demo randomness; a real node draws from its RNG (OsRng under std).
+    let mut rng = SeededRng::from_seed(&[7u8; 32]);
     let attempt = Sender::new(&rover_b, SourceName::SelfCertifying).send_confidential::<Kem, _>(
         &sender_trust,
         &dest_id,
         b"classified",
-        &mut SeededRng::from_seed(&[7u8; 32]),
+        &mut rng,
     );
     match attempt {
         Err(SendError::NoDestinationKey) => {
@@ -176,12 +177,7 @@ fn main() {
         .apply::<Sig>(&agency_a.announce_member(&dest_id, None, &dest_kem_pub))
         .unwrap();
     let sealed = Sender::new(&rover_b, SourceName::SelfCertifying)
-        .send_confidential::<Kem, _>(
-            &sender_trust,
-            &dest_id,
-            b"classified",
-            &mut SeededRng::from_seed(&[7u8; 32]),
-        )
+        .send_confidential::<Kem, _>(&sender_trust, &dest_id, b"classified", &mut rng)
         .expect("destination key now known");
     println!();
     println!("after the destination's bulletin arrives: sealed bundle emitted.");
@@ -202,7 +198,7 @@ fn main() {
     let v = rover_a
         .accept::<Sig>(&Sender::new(&rover_b, SourceName::SelfCertifying).send_plain(b"post-hack"))
         .unwrap();
-    println!("binding still verifies : {}", v.binding_verified);
+    println!("binding still verifies : true (the bundle was accepted)");
     println!("authorization          : {:?}", v.authorization);
     println!();
     println!("Key theft is bounded in time, not eliminated. The thief can act");

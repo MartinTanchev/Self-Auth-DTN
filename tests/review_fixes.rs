@@ -12,7 +12,7 @@
 //!    `authorize_at` refuses a lapsed member.
 
 use self_auth_dtn::prelude::*;
-use self_auth_dtn::verify::{bcb_aad, Sender, UNKNOWN_RECEIPT_TIME};
+use self_auth_dtn::verify::{bcb_aad, Sender};
 
 fn setup() -> (
     Authority<MockSig>,
@@ -97,14 +97,11 @@ fn membership_lapses_at_its_expiry() {
         rx.authorization_at(&a.node_id(), &SourceName::SelfCertifying, 101),
         Err(TrustError::MembershipExpired { expired_at: 100 })
     );
-    // No clock: fail safe.
-    assert!(rx
-        .authorization_at(
-            &a.node_id(),
-            &SourceName::SelfCertifying,
-            UNKNOWN_RECEIPT_TIME
-        )
-        .is_err());
+    // No clock: an expiring membership cannot be shown current. Fail safe.
+    assert_eq!(
+        rx.accept::<MockSig>(&bundle).unwrap().authorization,
+        Err(TrustError::MembershipExpired { expired_at: 100 })
+    );
 
     // Renewal: a fresh membership bulletin moves the expiry.
     let renewed = auth.announce_member_until(&a.node_id(), None, &a_kem, 500);

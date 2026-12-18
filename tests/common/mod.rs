@@ -41,6 +41,11 @@ impl Node {
     }
 }
 
+/// A deterministic RNG for tests. Production code draws fresh randomness.
+pub fn rng(seed: u8) -> SeededRng {
+    SeededRng::from_seed(&[seed; 32])
+}
+
 /// Fresh, never-repeating rotation seeds for `node_seed`'s `i`-th rotation.
 pub fn rot_seeds(node_seed: u8, i: u8) -> ([u8; 32], [u8; 32]) {
     let mut op = [0xA5u8; 32];
