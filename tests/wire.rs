@@ -379,10 +379,60 @@ mod carriage {
         // suite inside the self-auth block.
         let (bundle, _) = signed_bundle(false);
         let enc = encode_bundle(&bundle, SUITE_MOCK);
-        // [9-array, 1, suite...]: the suite is the third byte.
-        assert_eq!(enc[2], SUITE_MOCK as u8);
+        // [10-array, 1, 3, suite...]: the suite is the fourth byte.
+        assert_eq!(enc[3], SUITE_MOCK as u8);
         let mut forged = enc.clone();
-        forged[2] = SUITE_ML_DSA_87_LMOTS_SHA384 as u8;
+        forged[3] = SUITE_ML_DSA_87_LMOTS_SHA384 as u8;
         assert_eq!(decode_bundle(&forged).unwrap_err(), WireError::Malformed);
     }
+
+    #[test]
+    fn non_minimal_encoding_is_refused() {
+        // Re-encode the leading ADU tag (1) with a two-byte head: same value,
+        // different bytes. Deterministic CBOR makes the wire form unique.
+        let (bundle, _) = signed_bundle(false);
+        let enc = encode_bundle(&bundle, SUITE_MOCK);
+        assert_eq!(enc[1], 0x01);
+        let mut evil = vec![enc[0], 0x18, 0x01];
+        evil.extend_from_slice(&enc[2..]);
+        assert_eq!(decode_bundle(&evil).unwrap_err(), WireError::Malformed);
+    }
+}
+
+#[test]
+fn accepted_frames_have_exactly_one_encoding() {
+    // Deterministic CBOR: whatever the decoder accepts must re-encode to the
+    // very bytes it came from, so a bundle has one wire form (deduplication
+    // by hash of the wire bytes is sound).
+    let mut q = Node::new(1, SourceName::Ipn(42));
+    let (op, next) = rot_seeds(1, 0);
+    q.identity.rotate(&op, &next);
+    let mut auth = Authority::<Sig>::new("lab", &[1u8; 32]);
+    let frames = [
+        encode_bundle(&q.send(b"payload"), SUITE_MOCK),
+        encode_bundle(
+            &Node::new(2, SourceName::SelfCertifying).send(b"x"),
+            SUITE_MOCK,
+        ),
+        encode_bulletin(&auth.announce_member(&q.id(), Some(42), b"kem")),
+        encode_bulletin(&auth.announce_peer("other", b"root")),
+    ];
+    let mut rng = Prng(0x5EED);
+    let mut accepted = 0;
+    for base in &frames {
+        for _ in 0..4_000 {
+            let mut buf = base.clone();
+            let pos = (rng.next() as usize) % buf.len();
+            buf[pos] ^= 1 << (rng.next() % 8);
+            if let Ok((suite, b)) = decode_bundle(&buf) {
+                assert_eq!(encode_bundle(&b, suite), buf);
+                accepted += 1;
+            }
+            if let Ok(b) = decode_bulletin(&buf) {
+                assert_eq!(encode_bulletin(&b), buf);
+                accepted += 1;
+            }
+        }
+    }
+    assert!(accepted > 0, "some single-bit mutations stay well-formed");
 }

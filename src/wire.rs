@@ -1,23 +1,24 @@
-//! CBOR wire encoding (RFC 8949 subset) of the self-auth and
-//! confidentiality blocks as BPSec security-context parameters (block
-//! layouts below). Versioned and separate from the hashed encoding
-//! in `codec`, so the wire form can evolve without moving identifiers.
+//! CBOR wire encoding (RFC 8949 subset, deterministic encoding per section
+//! 4.2.1) of the self-auth and confidentiality blocks, and of whole bundles
+//! and bulletins for carriage as a payload. Versioned and separate from the
+//! hashed encoding in `codec`, so the wire form can evolve without moving
+//! identifiers.
 //!
-//! Self-auth block layout:
+//! Wire version 3 (crate 0.10): SHA-384 digests (48 bytes), hash-committed
+//! operational keys with the current key carried in full, LM-OTS
+//! establishment keys, no BCB nonce, CBOR text strings for names. Earlier
+//! versions are refused.
 //!
 //! ```text
-//! [ version, alg_suite,
-//!   [ first_public_key, next_commitment, metadata ],
-//!   inception_sig,
-//!   current_public_key,            (empty at zero rotations: it is the
-//!                                   first public key)
-//!   [ [ event_index, revealed_public_key, operational_commitment,
-//!       next_commitment, prior_event_hash, signature ] ... ] ]
+//! self_auth = [ 3, alg_suite,
+//!               [ first_public_key, next_commitment, metadata ],
+//!               inception_sig,
+//!               current_public_key,       (empty at zero rotations:
+//!                                          it is the first public key)
+//!               [ [ event_index, revealed_public_key, operational_commitment,
+//!                   next_commitment, prior_event_hash, signature ] ... ] ]
+//! bcb       = [ kem_ciphertext, kem_epoch, sealed_payload ]
 //! ```
-//!
-//! Version 3 (crate 0.10): SHA-384 digests (48 bytes), LM-OTS establishment
-//! keys, operational keys committed by hash in events and the current one
-//! carried in full, no BCB nonce. Earlier versions are refused.
 //!
 //! # Carriage as a payload
 //!
@@ -28,17 +29,19 @@
 //! lost is hop-by-hop checking by forwarders, which never parse payloads.
 //!
 //! ```text
-//! bundle   = [ 1, alg_suite, source_id, name_tag, ipn, self_auth, payload_tag,
-//!              payload, bib_signature ]
-//! bulletin = [ 2, issuer, seq, expires_at, body, signature ]
+//! bundle   = [ 1, 3, alg_suite, source_id, name_tag, ipn, self_auth,
+//!              payload_tag, payload, bib_signature ]
+//! bulletin = [ 2, 3, issuer, seq, expires_at, body, signature ]
 //! body     = [ 1, node_id, has_ipn, ipn, kem_public_key, kem_epoch ]
 //!          | [ 2, peer_name, peer_root_key ]
 //!          | [ 3, node_id, reason, effective_at ]
 //! ```
 //!
-//! `self_auth` is the [`encode_self_auth`] bytes and a confidential
-//! `payload` the [`encode_bcb`] bytes, each as a byte string. Text fields are
-//! UTF-8 byte strings. Readers refuse trailing bytes and unknown tags.
+//! `self_auth` is the [`encode_self_auth`] bytes and a confidential `payload`
+//! the [`encode_bcb`] bytes, each as a byte string. `issuer` and `peer_name`
+//! are text strings. Readers refuse trailing bytes, unknown tags, other
+//! versions, and non-minimal integer encodings (so the wire form of a bundle
+//! is unique).
 
 #[allow(unused_imports)]
 use crate::alloc_prelude::*;
@@ -72,7 +75,8 @@ pub enum WireError {
     UnexpectedType,
     /// The version field is not one this decoder understands.
     UnsupportedVersion,
-    /// Structurally invalid (bad lengths, trailing bytes, oversize counts).
+    /// Structurally invalid (bad lengths, trailing bytes, oversize counts,
+    /// non-minimal encodings).
     Malformed,
 }
 
@@ -106,6 +110,11 @@ fn put_uint(buf: &mut Vec<u8>, v: u64) {
 fn put_bstr(buf: &mut Vec<u8>, b: &[u8]) {
     put_head(buf, 2, b.len() as u64);
     buf.extend_from_slice(b);
+}
+
+fn put_tstr(buf: &mut Vec<u8>, s: &str) {
+    put_head(buf, 3, s.len() as u64);
+    buf.extend_from_slice(s.as_bytes());
 }
 
 fn put_array(buf: &mut Vec<u8>, len: u64) {
@@ -155,12 +164,12 @@ pub fn encode_bcb(bcb: &Bcb) -> Vec<u8> {
     buf
 }
 
-/// Encode a whole secured bundle (source, name, self-auth block, payload or
-/// BCB, BIB) for carriage as a bundle payload. See the module docs.
+/// Encode a whole secured bundle for carriage as a bundle payload.
 pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
     let mut buf = Vec::new();
-    put_array(&mut buf, 9);
+    put_array(&mut buf, 10);
     put_uint(&mut buf, ADU_BUNDLE);
+    put_uint(&mut buf, WIRE_VERSION);
     put_uint(&mut buf, alg_suite);
     put_bstr(&mut buf, &bundle.source_id);
     match bundle.name {
@@ -191,9 +200,10 @@ pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
 /// Encode a bulletin for carriage as a bundle payload.
 pub fn encode_bulletin(b: &Bulletin) -> Vec<u8> {
     let mut buf = Vec::new();
-    put_array(&mut buf, 6);
+    put_array(&mut buf, 7);
     put_uint(&mut buf, ADU_BULLETIN);
-    put_bstr(&mut buf, b.issuer.as_bytes());
+    put_uint(&mut buf, WIRE_VERSION);
+    put_tstr(&mut buf, &b.issuer);
     put_uint(&mut buf, b.seq);
     put_uint(&mut buf, b.expires_at);
     match &b.body {
@@ -217,7 +227,7 @@ pub fn encode_bulletin(b: &Bulletin) -> Vec<u8> {
         } => {
             put_array(&mut buf, 3);
             put_uint(&mut buf, 2);
-            put_bstr(&mut buf, peer_name.as_bytes());
+            put_tstr(&mut buf, peer_name);
             put_bstr(&mut buf, peer_root_key);
         }
         BulletinBody::Revocation {
@@ -257,7 +267,7 @@ impl<'a> Cur<'a> {
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
-        if self.p + n > self.d.len() {
+        if n > self.d.len() - self.p {
             return Err(WireError::Truncated);
         }
         let s = &self.d[self.p..self.p + n];
@@ -269,27 +279,36 @@ impl<'a> Cur<'a> {
         let b = self.byte()?;
         let major = b >> 5;
         let ai = b & 0x1f;
-        let value = match ai {
-            0..=23 => ai as u64,
-            24 => self.byte()? as u64,
+        let (value, min) = match ai {
+            0..=23 => (ai as u64, 0),
+            24 => (self.byte()? as u64, 24),
             25 => {
                 let s = self.take(2)?;
-                u16::from_be_bytes([s[0], s[1]]) as u64
+                (u16::from_be_bytes([s[0], s[1]]) as u64, 0x100)
             }
             26 => {
                 let s = self.take(4)?;
-                u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as u64
+                (
+                    u32::from_be_bytes([s[0], s[1], s[2], s[3]]) as u64,
+                    0x1_0000,
+                )
             }
             27 => {
                 let s = self.take(8)?;
-                u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]])
+                (
+                    u64::from_be_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]),
+                    0x1_0000_0000,
+                )
             }
             _ => return Err(WireError::Malformed), // indefinite lengths not used
         };
-        // NOTE: no size ceiling here. A header's value is only a *length* for
-        // byte strings and arrays; for a uint it is the integer itself, and
+        // Deterministic encoding: the shortest form only.
+        if value < min {
+            return Err(WireError::Malformed);
+        }
+        // No size ceiling here: a uint's value is the integer itself, and
         // arbitrarily large integers are legal. The allocation guard lives in
-        // bstr() and array(), the two places a hostile length could bite.
+        // the length readers.
         Ok((major, value))
     }
 
@@ -301,24 +320,30 @@ impl<'a> Cur<'a> {
         Ok(v)
     }
 
-    fn bstr(&mut self) -> Result<Vec<u8>, WireError> {
+    fn string(&mut self, want_major: u8) -> Result<&'a [u8], WireError> {
         let (major, len) = self.head()?;
-        if major != 2 {
+        if major != want_major {
             return Err(WireError::UnexpectedType);
         }
         if len > MAX_LEN {
             return Err(WireError::Malformed);
         }
-        Ok(self.take(len as usize)?.to_vec())
+        self.take(len as usize)
+    }
+
+    fn bstr(&mut self) -> Result<Vec<u8>, WireError> {
+        Ok(self.string(2)?.to_vec())
     }
 
     fn digest(&mut self) -> Result<Digest, WireError> {
-        let v = self.bstr()?;
-        v.try_into().map_err(|_| WireError::Malformed)
+        self.string(2)?.try_into().map_err(|_| WireError::Malformed)
     }
 
     fn text(&mut self) -> Result<String, WireError> {
-        String::from_utf8(self.bstr()?).map_err(|_| WireError::Malformed)
+        let b = self.string(3)?;
+        core::str::from_utf8(b)
+            .map(|s| s.to_string())
+            .map_err(|_| WireError::Malformed)
     }
 
     fn array(&mut self) -> Result<u64, WireError> {
@@ -447,8 +472,11 @@ pub fn adu_kind(bytes: &[u8]) -> Option<u64> {
 /// is verified here: hand the bundle to [`crate::verify::Receiver`].
 pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
     let mut c = Cur { d: bytes, p: 0 };
-    if c.array()? != 9 || c.uint()? != ADU_BUNDLE {
+    if c.array()? != 10 || c.uint()? != ADU_BUNDLE {
         return Err(WireError::Malformed);
+    }
+    if c.uint()? != WIRE_VERSION {
+        return Err(WireError::UnsupportedVersion);
     }
     let alg_suite = c.uint()?;
     let source_id = c.digest()?;
@@ -457,13 +485,13 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
         (1, n) => SourceName::Ipn(n),
         _ => return Err(WireError::Malformed),
     };
-    let (inner_suite, self_auth) = decode_self_auth(&c.bstr()?)?;
+    let (inner_suite, self_auth) = decode_self_auth(c.string(2)?)?;
     if inner_suite != alg_suite {
         return Err(WireError::Malformed);
     }
     let payload = match c.uint()? {
         0 => Payload::Plain(c.bstr()?),
-        1 => Payload::Confidential(decode_bcb(&c.bstr()?)?),
+        1 => Payload::Confidential(decode_bcb(c.string(2)?)?),
         _ => return Err(WireError::Malformed),
     };
     let signature = c.bstr()?;
@@ -484,8 +512,11 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
 /// [`crate::trust::TrustStore`], which checks the signature.
 pub fn decode_bulletin(bytes: &[u8]) -> Result<Bulletin, WireError> {
     let mut c = Cur { d: bytes, p: 0 };
-    if c.array()? != 6 || c.uint()? != ADU_BULLETIN {
+    if c.array()? != 7 || c.uint()? != ADU_BULLETIN {
         return Err(WireError::Malformed);
+    }
+    if c.uint()? != WIRE_VERSION {
+        return Err(WireError::UnsupportedVersion);
     }
     let issuer = c.text()?;
     let seq = c.uint()?;
@@ -534,8 +565,6 @@ mod tests {
 
     #[test]
     fn cbor_heads_roundtrip_boundaries() {
-        // Encode the boundary values and decode them back. Large integers are
-        // legal uints; the size ceiling applies to lengths, not values.
         for v in [
             0u64,
             23,
@@ -545,6 +574,7 @@ mod tests {
             65535,
             65536,
             u32::MAX as u64,
+            u32::MAX as u64 + 1,
             u64::MAX,
         ] {
             let mut buf = Vec::new();
@@ -556,9 +586,21 @@ mod tests {
     }
 
     #[test]
+    fn non_minimal_heads_are_rejected() {
+        // 5 encoded with a one-byte, two-byte, four-byte and eight-byte head.
+        for enc in [
+            &[0x18, 0x05][..],
+            &[0x19, 0x00, 0x05][..],
+            &[0x1a, 0, 0, 0, 5][..],
+            &[0x1b, 0, 0, 0, 0, 0, 0, 0, 5][..],
+        ] {
+            let mut c = Cur { d: enc, p: 0 };
+            assert_eq!(c.uint(), Err(WireError::Malformed));
+        }
+    }
+
+    #[test]
     fn oversize_length_header_is_rejected() {
-        // A byte-string header claiming more than MAX_LEN bytes must fail
-        // structurally, before any allocation is attempted.
         let mut buf = Vec::new();
         put_head(&mut buf, 2, MAX_LEN + 1);
         let mut c = Cur { d: &buf, p: 0 };
@@ -568,6 +610,20 @@ mod tests {
         put_head(&mut buf, 4, MAX_LEN + 1);
         let mut c = Cur { d: &buf, p: 0 };
         assert_eq!(c.array(), Err(WireError::Malformed));
+    }
+
+    #[test]
+    fn text_is_major_type_3() {
+        let mut buf = Vec::new();
+        put_tstr(&mut buf, "agency-a");
+        assert_eq!(buf[0] >> 5, 3);
+        let mut c = Cur { d: &buf, p: 0 };
+        assert_eq!(c.text().unwrap(), "agency-a");
+        // A byte string where text is required is refused.
+        let mut buf = Vec::new();
+        put_bstr(&mut buf, b"agency-a");
+        let mut c = Cur { d: &buf, p: 0 };
+        assert_eq!(c.text(), Err(WireError::UnexpectedType));
     }
 
     #[test]
