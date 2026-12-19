@@ -25,6 +25,9 @@ cargo run --release --example coverage -- --seeds 100   # synthetic plan, 95% co
 cargo run --release --example footprint --features pq  # heap, stack, time per operation (host)
 cargo run --example overhead                           # includes FN-DSA-1024 rows
 cargo test --all-targets --features "pq fndsa"         # adds the FN-DSA-1024 suite
+cargo run --release --example flood                    # minted-identity flood vs holding budgets
+make cddl                                              # encoders against spec/self-auth-dtn.cddl
+make vectors                                           # regenerate and check spec/vectors (real crates)
 UD3TN_DIR=~/ud3tn ./integrations/ud3tn/run-local.sh   # two real uD3TN nodes
 ./integrations/dtn7/run-local.sh                       # two dtn7-rs nodes (not yet run, see its README)
 make formal                                   # Tamarin proofs, one lemma at a time
@@ -112,8 +115,10 @@ remembers the identities of bundles it accepted (`SeenCache`, bounded) and
 drops a copy before any signature work, and drops bundles past their
 lifetime. Only verified bundles enter the cache, so a forgery sent first
 cannot block the genuine one. The sequence counter belongs to the
-`Identity`; an application that restarts must persist it
-(`Identity::next_seq` / `set_next_seq`).
+`Identity`. With `Identity::set_seq_lease(block, persist)` it is handed out
+in leases whose end is persisted before any number past it is used, one
+write per `block` bundles; after a restart `resume_seq` starts at the
+stored end, so no bundle identity is ever reused.
 
 **Delta material.** A sender that knows which key log a receiver holds can
 send only the events it lacks (`send_plain_since`): 8.7 kB instead of 16.0
@@ -134,6 +139,21 @@ it and revoke the identifier (`Authority::revoke_for_duplicity`, reason
 versioned, hash-checked envelope; `restore` refuses anything malformed or of
 another kind. Snapshots hold no secrets: KEM decapsulation keys are passed
 back in on restore.
+
+**Stapled membership.** `Sender::set_staple` attaches the source's own
+membership bulletin to the bundles that carry identity material, like OCSP
+stapling. A receiver that already holds the issuing collective's root
+authorizes the bundle on arrival instead of waiting for the bulletin flood.
+The staple is applied only after the binding verifies, and only while the
+source is not yet a member.
+
+**Native BPSec.** `bpsec::encode` writes a self-auth bundle as an RFC 9171
+bundle: its own primary block (CRC-32C, creation time and lifetime inside
+the signed bytes), a BIB, or a BCB for a confidential bundle, with the
+self-auth security context (RFC 9172; id -1453, local range until IANA
+assigns one), and the payload block. `bpsec::decode` returns a `Bundle` for
+the receiver. The format is in [`spec/`](spec/README.md) as CDDL, with
+deterministic test vectors.
 
 **Routing.** `routing::ContactPlan` reads and writes ION contact plans
 (`a contact` / `a range`) and computes earliest-arrival routes (contact
@@ -181,21 +201,27 @@ waiting for a trusted hop costs against taking any hop now.
 
 ## Verification
 
-- **Tests.** 171 tests (`--features "ud3tn dtn7"`), 159 with `pq`: one regression
+- **Tests.** 195 tests (`--features "ud3tn dtn7"`), 190 with `"pq fndsa"`: one regression
   test per fixed flaw, arrival-order tests for every trust rule, decoder
   mutation tests including "accepted frames re-encode exactly", resource
   bounds, and end-to-end scenarios (rotation, compromise, forks, federation,
   revocation, re-admission, compact bundles, confidentiality, epoch erasure,
-  duplicates, per-link budgets, delta material, snapshots, routing).
+  duplicates, per-link budgets, delta material, snapshots, routing,
+  sequence leases, stapling, BPSec encoding).
   `tests/overhead.rs` pins `wire::bundle_overhead` to real ML-DSA-87 bundles.
 - **LM-OTS.** A known-answer test, cross-checked against an independent
   Python implementation of RFC 8554 (`integrations/lmots_ref.py`, run in CI).
-- **Fuzzing.** Ten cargo-fuzz targets: every wire decoder, the AAP 2.0 and
-  BP7 readers, snapshot restore, ION plans, and receivers driven by arbitrary
+- **Fuzzing.** Eleven cargo-fuzz targets: every wire decoder, the BPSec
+  decoder, the AAP 2.0 and BP7 readers, snapshot restore, ION plans, and receivers driven by arbitrary
   frames or by mutated valid bundles on fuzzer-chosen links, checking every
   budget after every step. A seed corpus (`examples/fuzz_corpus.rs`) and an
   overnight script (`scripts/fuzz-overnight.sh`). See
-  [`fuzz/README.md`](fuzz/README.md).
+  [`fuzz/README.md`](fuzz/README.md). Inputs that once crashed a target
+  live in `fuzz/regressions/` and are replayed first by every run.
+- **Wire format.** [`spec/self-auth-dtn.cddl`](spec/self-auth-dtn.cddl)
+  specifies every structure on the wire; CI checks every encoder's output
+  against it (`scripts/cddl_check.py`) and regenerates the deterministic
+  test vectors (`spec/vectors/`, once committed) byte for byte.
 - **Interop.** Two uD3TN nodes over MTCP, one scripted exchange (held
   bundles, promotion, decryption, an unvouched sender, revocation). See
   [`integrations/ud3tn`](integrations/ud3tn/README.md). The same exchange
@@ -230,6 +256,14 @@ over 0.10. Relative to the payload, ML-DSA-87, compact: 7.3% on a 64 KiB science
 bundle, 4.6 times a 1 KiB telecommand. A full bundle is needed once per
 sender and receiver after each rotation; in the CCSDS Mars scenario that is
 73 kB in all against 362 GB of traffic.
+
+A stapled membership bulletin adds 6,268 B (ML-DSA-87 root signature and
+an ML-KEM-1024 key), on the bundles that carry identity material only.
+In the native BPSec form the whole RFC 9171 bundle costs 4,822 B over a
+1 KiB payload compact with an ipn-named source (5,010 B with the
+self-certifying source EID) and 12,109 B full, against the figures above
+for the payload carriage before the agent wraps it in its own bundle
+(`bpsec::bp7_overhead`, pinned to real bundles).
 
 Both suites use LM-OTS establishment keys, SHA-384 bindings and ML-KEM-1024.
 ML-DSA-87 (category 5) costs 1.3 kB per bundle more than ML-DSA-65 (category
@@ -354,11 +388,36 @@ What it shows:
 - **The relay is upstream of the asset** on these topologies, so it learns of
   an agreement first. A sender that waits until it knows (agreed hop) gains
   nothing over bulletin-only.
-- **Holding moves storage, it does not remove it.** Relays hold up to about
-  55 GB per rover under prefer-agreed (59 GB any-hop), and up to 104 GB in the
-  worst sweep configuration. Relay storage and the relay-to-ground leg are
-  not modelled; end-to-end figures need a DTN emulator such as
-  [esa/nse2](https://github.com/esa/nse2).
+- **Holding moves storage, it does not remove it.** At the boundary, relays
+  hold up to about 55 GB per rover under prefer-agreed (59 GB any-hop), up to
+  103 GB in the worst sweep configuration. End to end (each block routed on
+  from the boundary hop to its destination over the actual contacts), the
+  latency gain survives, Mars federation 5.3 d against 8.3 d, but the busiest
+  node peaks at 88 GB against 17 GB for bulletin-only (lunar: 129 GB against
+  14 GB). With 20 GB per node, 1,746 block arrivals under prefer agreed find
+  a node already full (`--relay-cap-gb 20`). Contention past the first hop
+  is not modelled; a DTN emulator such as
+  [esa/nse2](https://github.com/esa/nse2) would add it.
+- **A certificate in the bundle does not close the window.** If each bundle
+  carried its operator's signed membership (no self-certifying binding), a
+  hop could accept it once it holds the issuer's root. In every one of the
+  240 sweep configurations that schedule equals bulletin-only: the window is
+  the agreement itself (the peering bulletin), and no hop can check a
+  certificate before the agreement reaches it. Stapling the membership to
+  self-auth bundles likewise equals prefer agreed, except for nodes that join
+  after the agreement (`--join-day 15`: up to 2.7 h earlier, 0.9 h on
+  average).
+- **Most of the gap to the oracle is knowledge, not contention.** The oracle
+  gives every block the source's radio to itself. A hindsight schedule that
+  shares the radio (block by block, each on the contact that accepts it
+  earliest) reaches 3.9 d on Mars with a late blue provider, against 3.2 d
+  for the oracle and 5.1 d for prefer agreed: contention explains 0.7 days,
+  the other 1.2 are knowing which provider will authorize soon.
+- **Revocations take hours to reach relays.** Revoked on day 12, a Mars
+  rover's revocation reaches its relays after up to 13.8 h, and one relay
+  accepts 20 of its blocks as authorized in between (lunar: 4.6 h). Sending
+  bulletins at their real size, even at 0.1% of a link's rate, changes no
+  latency by more than 0.01 h.
 
 Baselines that need no simulation of their own: pre-distributed keys for
 every foreign node give the any-hop schedule but require every future peer's
@@ -381,6 +440,13 @@ inter-collective encounters, 47.1 ± 1.0 pairs authorized only
 retroactively, a window of 23.1 ± 0.4 steps, and 103.7 ± 1.7 bundles
 promoted that bulletin-only discards (80 to 126). The default seed's 115 is
 above the mean.
+
+`flood` (minted identities on one link, mock crypto): with a 64 KiB holding
+budget and no per-link limit, 4 minted identities per honest bundle leave
+32% of 120 honest held bundles to be promoted, 64 leave 2%; with 16 KiB per
+link, 100% at every rate. An honest node on the attacker's own link is not
+protected by the budget (0 of 6 from 4 per honest bundle on); a token bucket
+per link keeps 5 of 6, refusing 97% of the flood before any signature work.
 
 `refscenario --export-ion DIR` writes each scenario's actual and planned
 contacts as ION contact plans (`ionrc` syntax), for ION or for other tools.
@@ -408,7 +474,19 @@ contacts as ION contact plans (`ionrc` syntax), for ION or for other tools.
 - **FN-DSA-1024 suite** (feature `fndsa`, draft FIPS 206): compact bundles
   of 1,408 B instead of 4,755 B.
 - **`refscenario`**: a wait-bound policy and `--drop F` (planned contacts
-  that never come).
+  that never come); a certificate-in-bundle baseline and stapled self-auth
+  (`--join-day J`); hindsight with contention; bulletins sent at their real
+  size (`--bulletin-share S`) and revocation propagation; end to end with
+  relay storage (`--relay-cap-gb G`).
+- **Sequence leasing** (`Identity::set_seq_lease`, `resume_seq`).
+- **Stapled membership** (`Sender::set_staple`).
+- **Native BPSec form** (`bpsec`): RFC 9171 bundles with the self-auth
+  security context; `dtn7_node --bpsec` sends them through `POST /insert`.
+- **CDDL** (`spec/`), checked against the encoders; **test vectors**
+  (feature `test-vectors`, never for deployment).
+- **`flood`**: minted identities on one link against the holding budgets.
+- Fix: the ION plan parser overflowed on absurd years (found by the fuzz
+  smoke run in CI).
 
 Correction to the 0.10 notes: they said GitLab CI mirrored GitHub's. It did
 not run `cargo deny`, the fuzz smoke run or the LM-OTS reference check; it
@@ -461,15 +539,23 @@ The wire format is now version 4; earlier versions are refused.
   bundles of senders not yet vouched for (members are never evicted).
   Per-link budgets confine it to the links it arrives on; they cannot tell
   an honest stranger from a minted one on the same link.
-- The sequence counter is the application's to persist. Snapshots do not
-  include it, nor any secret key.
+- Snapshots hold no secret key and no sequence counter; use a sequence
+  lease (`set_seq_lease`) to keep the counter across restarts.
 - A collective cannot distrust a single member of a peer collective except
   by revoking it itself; withdrawing the peering is the coarse lever.
 - Sending confidentially still needs the destination's KEM key from a
   bulletin.
-- On uD3TN and dtn7-rs the security blocks travel inside the payload, so
-  forwarders cannot check them; checking at every hop needs BPSec in the
-  agent. The dtn7-rs path has not been run against dtnd.
+- On uD3TN the security blocks travel inside the payload. The native BPSec
+  form (`bpsec`) puts them in RFC 9172 blocks, but no agent implements the
+  self-auth context yet, so relays forward them unchecked (if their policy
+  keeps unknown contexts at all). The dtn7-rs path, payload and native, has
+  not been run against dtnd.
+- The CDDL is checked by this repository's own subset checker; a full CDDL
+  tool has not been run on it. The test vectors are generated but not yet
+  committed (they need the real crypto crates).
+- Holding moves storage onto relays: on Mars, prefer agreed needs 88 GB at
+  the busiest node against 17 GB for bulletin-only (end to end, in
+  `refscenario`). Relays have to be provisioned for it.
 - Without `std`, ML-DSA signs deterministically (FIPS 204 permits it), which
   is more exposed to fault and side-channel attacks than hedged signing.
 - FN-DSA-1024 (`fndsa`) tracks a draft standard; see "FN-DSA-1024" above.
