@@ -173,6 +173,9 @@ pub enum VerifyError {
     /// The bundle's lifetime ended before it arrived (creation time plus
     /// lifetime is earlier than the receiver's clock).
     Expired,
+    /// The link the bundle arrived on is over its rate budget. Refused
+    /// before any signature work.
+    LinkBudget,
 }
 
 /// The state a valid chain ends in.

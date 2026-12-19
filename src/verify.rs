@@ -532,6 +532,33 @@ pub struct ReceiverLimits {
     /// Longest a bundle identity is remembered, seconds, whatever lifetime
     /// the bundle claims.
     pub max_lifetime: u64,
+    /// Held bytes per link (the link's oldest dropped). Below
+    /// `max_held_bytes`, so one contact flooding freshly minted identities
+    /// cannot evict what other contacts brought in.
+    pub max_held_bytes_per_link: usize,
+    /// Pending (compact, waiting for a log) bytes per link.
+    pub max_pending_bytes_per_link: usize,
+    /// Optional rate limit per link, charged before any signature work.
+    pub link_rate: Option<LinkRate>,
+}
+
+/// Which link (convergence-layer contact) a bundle arrived on. Chosen by the
+/// caller; identifiers are free to mint, links are not, so budgets attach
+/// to links.
+pub type LinkId = u64;
+
+/// The link used by [`Receiver::accept`] and [`Receiver::accept_at`].
+pub const UNSPECIFIED_LINK: LinkId = 0;
+
+/// A token bucket per link: `burst_bytes` of credit, refilled at
+/// `bytes_per_second` on the receiver's clock. Every bundle is charged its
+/// size before verification; the charge is refunded once the bundle
+/// verifies from an authorized source, so members are effectively
+/// unmetered and a sender claiming a member's identifier is still charged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LinkRate {
+    pub bytes_per_second: u64,
+    pub burst_bytes: u64,
 }
 
 impl Default for ReceiverLimits {
@@ -545,6 +572,9 @@ impl Default for ReceiverLimits {
             max_pending_bytes: 4 << 20,
             max_seen: 65_536,
             max_lifetime: DEFAULT_LIFETIME,
+            max_held_bytes_per_link: 32 << 20,
+            max_pending_bytes_per_link: 2 << 20,
+            link_rate: None,
         }
     }
 }
@@ -594,12 +624,14 @@ struct Held {
     payload: HeldPayload,
     size: usize,
     seq: u64,
+    link: LinkId,
 }
 
 struct Pending {
     bundle: Bundle,
     now: Option<u64>,
     size: usize,
+    link: LinkId,
 }
 
 /// A node that receives bundles and bulletins, in any order.
@@ -616,6 +648,11 @@ pub struct Receiver<K: KemScheme> {
     held: BTreeMap<NodeId, VecDeque<Held>>,
     /// Every held bundle by arrival, for O(log n) global eviction.
     held_order: BTreeMap<u64, NodeId>,
+    /// The same, per link, for per-link eviction.
+    held_by_link: BTreeMap<(LinkId, u64), NodeId>,
+    link_held_bytes: BTreeMap<LinkId, usize>,
+    /// Token buckets: (credit, last refill time).
+    buckets: BTreeMap<LinkId, (u64, u64)>,
     held_bytes: usize,
     pending: VecDeque<Pending>,
     pending_bytes: usize,
@@ -644,6 +681,9 @@ impl<K: KemScheme> Receiver<K> {
             lru_full: BTreeMap::new(),
             held: BTreeMap::new(),
             held_order: BTreeMap::new(),
+            held_by_link: BTreeMap::new(),
+            link_held_bytes: BTreeMap::new(),
+            buckets: BTreeMap::new(),
             held_bytes: 0,
             pending: VecDeque::new(),
             pending_bytes: 0,
@@ -704,7 +744,7 @@ impl<K: KemScheme> Receiver<K> {
     /// fails safe: any revocation of the source, and any suspect span from a
     /// lifted one, excludes them from promotion.
     pub fn accept<S: SignatureScheme>(&mut self, bundle: &Bundle) -> Result<Verdict, VerifyError> {
-        self.accept_clock::<S>(bundle, None)
+        self.accept_on::<S>(UNSPECIFIED_LINK, bundle, None)
     }
 
     /// Accept a bundle at local time `now` (seconds, deployment epoch).
@@ -713,7 +753,47 @@ impl<K: KemScheme> Receiver<K> {
         bundle: &Bundle,
         now: u64,
     ) -> Result<Verdict, VerifyError> {
-        self.accept_clock::<S>(bundle, Some(now))
+        self.accept_on::<S>(UNSPECIFIED_LINK, bundle, Some(now))
+    }
+
+    /// Accept a bundle that arrived on `link`, at local time `now` if the
+    /// receiver has a clock. Held and pending bytes are budgeted per link,
+    /// and with [`ReceiverLimits::link_rate`] set, the link is rate limited
+    /// ([`VerifyError::LinkBudget`]) before any signature work. Without a
+    /// clock the rate limit is not applied (it cannot refill).
+    pub fn accept_on<S: SignatureScheme>(
+        &mut self,
+        link: LinkId,
+        bundle: &Bundle,
+        now: Option<u64>,
+    ) -> Result<Verdict, VerifyError> {
+        let charge = bundle.approx_size() as u64;
+        if let (Some(rate), Some(t)) = (self.limits.link_rate, now) {
+            let (credit, last) = self
+                .buckets
+                .get(&link)
+                .copied()
+                .unwrap_or((rate.burst_bytes, t));
+            let refill = t.saturating_sub(last).saturating_mul(rate.bytes_per_second);
+            let credit = credit.saturating_add(refill).min(rate.burst_bytes);
+            if credit < charge {
+                self.buckets.insert(link, (credit, t));
+                return Err(VerifyError::LinkBudget);
+            }
+            self.buckets.insert(link, (credit - charge, t));
+        }
+        let v = self.accept_clock::<S>(link, bundle, now)?;
+        if v.is_authorized() {
+            if let (Some(rate), Some(b)) = (self.limits.link_rate, self.buckets.get_mut(&link)) {
+                b.0 = b.0.saturating_add(charge).min(rate.burst_bytes);
+            }
+        }
+        Ok(v)
+    }
+
+    /// Bytes currently held from bundles that arrived on `link`.
+    pub fn held_bytes_on(&self, link: LinkId) -> usize {
+        self.link_held_bytes.get(&link).copied().unwrap_or(0)
     }
 
     fn touch(&mut self) -> u64 {
@@ -781,6 +861,7 @@ impl<K: KemScheme> Receiver<K> {
 
     fn accept_clock<S: SignatureScheme>(
         &mut self,
+        link: LinkId,
         bundle: &Bundle,
         now: Option<u64>,
     ) -> Result<Verdict, VerifyError> {
@@ -879,7 +960,7 @@ impl<K: KemScheme> Receiver<K> {
                         self.bump(&node_id);
                     }
                     None => {
-                        self.queue_pending(bundle, now);
+                        self.queue_pending(link, bundle, now);
                         return Err(VerifyError::MaterialRequired);
                     }
                 }
@@ -908,7 +989,7 @@ impl<K: KemScheme> Receiver<K> {
             .authorize_clock(&node_id, &bundle.name, now)
             .cloned();
         let held = if authorization.is_err() {
-            self.hold(node_id, bundle, now)
+            self.hold(link, node_id, bundle, now)
         } else {
             0
         };
@@ -1034,9 +1115,9 @@ impl<K: KemScheme> Receiver<K> {
         }
     }
 
-    fn queue_pending(&mut self, bundle: &Bundle, now: Option<u64>) {
+    fn queue_pending(&mut self, link: LinkId, bundle: &Bundle, now: Option<u64>) {
         let size = bundle.approx_size();
-        if size > self.limits.max_pending_bytes {
+        if size > self.limits.max_pending_bytes || size > self.limits.max_pending_bytes_per_link {
             return;
         }
         self.pending_bytes += size;
@@ -1044,7 +1125,26 @@ impl<K: KemScheme> Receiver<K> {
             bundle: bundle.clone(),
             now,
             size,
+            link,
         });
+        // This link's share first, then the global budget.
+        let mut on_link: usize = self
+            .pending
+            .iter()
+            .filter(|p| p.link == link)
+            .map(|p| p.size)
+            .sum();
+        while on_link > self.limits.max_pending_bytes_per_link {
+            match self.pending.iter().position(|p| p.link == link) {
+                Some(i) => {
+                    if let Some(p) = self.pending.remove(i) {
+                        on_link -= p.size;
+                        self.pending_bytes -= p.size;
+                    }
+                }
+                None => break,
+            }
+        }
         while self.pending_bytes > self.limits.max_pending_bytes {
             match self.pending.pop_front() {
                 Some(p) => self.pending_bytes -= p.size,
@@ -1062,7 +1162,7 @@ impl<K: KemScheme> Receiver<K> {
         self.pending_bytes = 0;
         let mut out = Vec::new();
         for p in queue {
-            if let Ok(v) = self.accept_clock::<S>(&p.bundle, p.now) {
+            if let Ok(v) = self.accept_clock::<S>(p.link, &p.bundle, p.now) {
                 out.push(v);
             }
         }
@@ -1079,7 +1179,7 @@ impl<K: KemScheme> Receiver<K> {
         self.pending.len()
     }
 
-    fn hold(&mut self, node_id: NodeId, bundle: &Bundle, now: Option<u64>) -> usize {
+    fn hold(&mut self, link: LinkId, node_id: NodeId, bundle: &Bundle, now: Option<u64>) -> usize {
         let payload = match &bundle.payload {
             Payload::Plain(p) => HeldPayload::Plain(p.clone()),
             Payload::Confidential(b) => HeldPayload::Sealed(b.clone()),
@@ -1087,53 +1187,93 @@ impl<K: KemScheme> Receiver<K> {
         // Budget the bookkeeping too, so a flood of tiny payloads is bounded.
         let size = bundle.payload.size() + HELD_ENTRY_OVERHEAD;
         let limits = self.limits;
-        if size > limits.max_held_bytes_per_source || size > limits.max_held_bytes {
+        if size > limits.max_held_bytes_per_source
+            || size > limits.max_held_bytes
+            || size > limits.max_held_bytes_per_link
+        {
             return self.held(&node_id);
         }
         let seq = self.touch();
-        let q = self.held.entry(node_id).or_default();
-        let mut source_bytes: usize = q.iter().map(|e| e.size).sum();
-        while !q.is_empty()
-            && (q.len() >= limits.max_held_per_source
-                || source_bytes + size > limits.max_held_bytes_per_source)
-        {
-            if let Some(old) = q.pop_front() {
-                source_bytes -= old.size;
-                self.held_bytes -= old.size;
-                self.held_order.remove(&old.seq);
+        // Per source: drop this source's oldest.
+        while let Some((len, bytes, front)) = self.held.get(&node_id).map(|q| {
+            (
+                q.len(),
+                q.iter().map(|e| e.size).sum::<usize>(),
+                q.front().map(|e| e.seq),
+            )
+        }) {
+            if len < limits.max_held_per_source && bytes + size <= limits.max_held_bytes_per_source
+            {
+                break;
+            }
+            match front {
+                Some(s) => self.drop_held(&node_id, s),
+                None => break,
             }
         }
-        q.push_back(Held {
+        self.held.entry(node_id).or_default().push_back(Held {
             received_at: now,
             name: bundle.name.clone(),
             payload,
             size,
             seq,
+            link,
         });
         self.held_bytes += size;
         self.held_order.insert(seq, node_id);
-        // Global budget: drop the globally oldest held bundles. Each source's
-        // queue is in arrival order, so the oldest overall is some queue's
-        // front.
-        while self.held_bytes > limits.max_held_bytes {
-            let (oldest, k) = match self.held_order.iter().next() {
-                Some((s, k)) => (*s, *k),
+        self.held_by_link.insert((link, seq), node_id);
+        *self.link_held_bytes.entry(link).or_default() += size;
+        // Per link: drop this link's oldest, whatever source it came from.
+        while self.held_bytes_on(link) > limits.max_held_bytes_per_link {
+            let oldest = self
+                .held_by_link
+                .range((link, 0)..=(link, u64::MAX))
+                .next()
+                .map(|(&(_, s), &k)| (s, k));
+            match oldest {
+                Some((s, k)) => self.drop_held(&k, s),
                 None => break,
-            };
-            self.held_order.remove(&oldest);
-            let mut empty = false;
-            if let Some(q) = self.held.get_mut(&k) {
-                if let Some(e) = q.pop_front() {
-                    debug_assert_eq!(e.seq, oldest);
-                    self.held_bytes -= e.size;
-                }
-                empty = q.is_empty();
             }
-            if empty {
-                self.held.remove(&k);
+        }
+        // Global budget: drop the globally oldest held bundles.
+        while self.held_bytes > limits.max_held_bytes {
+            match self.held_order.iter().next().map(|(&s, &k)| (s, k)) {
+                Some((s, k)) => self.drop_held(&k, s),
+                None => break,
             }
         }
         self.held(&node_id)
+    }
+
+    /// Remove one held entry and every index that names it.
+    fn drop_held(&mut self, node_id: &NodeId, seq: u64) {
+        let mut removed = None;
+        let mut empty = false;
+        if let Some(q) = self.held.get_mut(node_id) {
+            if let Some(i) = q.iter().position(|e| e.seq == seq) {
+                removed = q.remove(i);
+            }
+            empty = q.is_empty();
+        }
+        if let Some(e) = removed {
+            self.forget_held(&e);
+        }
+        if empty {
+            self.held.remove(node_id);
+        }
+    }
+
+    /// Account for a held entry leaving (dropped or promoted).
+    fn forget_held(&mut self, e: &Held) {
+        self.held_bytes -= e.size;
+        self.held_order.remove(&e.seq);
+        self.held_by_link.remove(&(e.link, e.seq));
+        if let Some(b) = self.link_held_bytes.get_mut(&e.link) {
+            *b -= e.size;
+            if *b == 0 {
+                self.link_held_bytes.remove(&e.link);
+            }
+        }
     }
 
     /// Whether a held entry passes the receipt-time rules.
@@ -1221,8 +1361,7 @@ impl<K: KemScheme> Receiver<K> {
         };
         let mut out = Vec::new();
         for e in q.iter() {
-            self.held_bytes -= e.size;
-            self.held_order.remove(&e.seq);
+            self.forget_held(e);
             if self.passes(node_id, e) && self.ipn_ok(node_id, &e.name) {
                 if let Some(p) = self.readable(node_id, e) {
                     out.push(p);
