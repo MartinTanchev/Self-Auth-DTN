@@ -33,7 +33,11 @@
 //! ```text
 //! bundle   = [ 1, 4, alg_suite, source_id, created_time, created_seq,
 //!              lifetime, name_tag, ipn, log_len, log_head,
-//!              self_auth / null, payload_tag, payload, bib_signature ]
+//!              material, payload_tag, payload, bib_signature ]
+//! material = null                                    (compact)
+//!          | bstr(self_auth)                         (full)
+//!          | [ base_len, base_head, current_public_key,
+//!              [ events after the base ... ] ]       (delta)
 //! bulletin = [ 2, 4, issuer, seq, expires_at, body, signature ]
 //! body     = [ 1, node_id, has_ipn, ipn, kem_public_key, kem_epoch ]
 //!          | [ 2, peer_name, peer_root_key ]
@@ -52,7 +56,7 @@ use crate::bulletin::{Bulletin, BulletinBody, RevocationReason};
 use crate::crypto::{OneTimeScheme, SignatureScheme};
 use crate::hash::{Digest, DIGEST_LEN};
 use crate::identity::InceptionRecord;
-use crate::keylog::{DuplicityEvidence, KeyEvent, LogRef, SelfAuthBlock};
+use crate::keylog::{DeltaBlock, DuplicityEvidence, KeyEvent, LogRef, SelfAuthBlock};
 use crate::naming::SourceName;
 use crate::verify::{Bcb, Bib, Bundle, Creation, Payload};
 
@@ -227,9 +231,19 @@ pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
     }
     put_uint(&mut buf, bundle.log_ref.len as u64);
     put_bstr(&mut buf, &bundle.log_ref.head);
-    match &bundle.material {
-        Some(m) => put_bstr(&mut buf, &encode_self_auth(m, alg_suite)),
-        None => buf.push(CBOR_NULL),
+    match (&bundle.material, &bundle.delta) {
+        (Some(m), _) => put_bstr(&mut buf, &encode_self_auth(m, alg_suite)),
+        (None, Some(d)) => {
+            put_array(&mut buf, 4);
+            put_uint(&mut buf, d.base.len as u64);
+            put_bstr(&mut buf, &d.base.head);
+            put_bstr(&mut buf, &d.current_public_key);
+            put_array(&mut buf, d.events.len() as u64);
+            for e in &d.events {
+                put_event(&mut buf, e);
+            }
+        }
+        (None, None) => buf.push(CBOR_NULL),
     }
     match &bundle.payload {
         Payload::Plain(p) => {
@@ -360,6 +374,46 @@ pub fn bundle_overhead(
     payload_len: usize,
     confidential: bool,
 ) -> usize {
+    shaped_overhead(
+        sizes,
+        rotations,
+        material,
+        None,
+        metadata_len,
+        payload_len,
+        confidential,
+    )
+}
+
+/// As [`bundle_overhead`], for a delta bundle carrying `events` rotation
+/// events (the ones a receiver holding the earlier log lacks) and the
+/// current key.
+pub fn delta_overhead(
+    sizes: &SuiteSizes,
+    events: usize,
+    payload_len: usize,
+    confidential: bool,
+) -> usize {
+    shaped_overhead(
+        sizes,
+        events,
+        false,
+        Some(events),
+        0,
+        payload_len,
+        confidential,
+    )
+}
+
+fn shaped_overhead(
+    sizes: &SuiteSizes,
+    rotations: usize,
+    material: bool,
+    delta_events: Option<usize>,
+    metadata_len: usize,
+    payload_len: usize,
+    confidential: bool,
+) -> usize {
     let z = |n: usize| vec![0u8; n];
     let d: Digest = [0u8; DIGEST_LEN];
     let events: Vec<KeyEvent> = (1..=rotations)
@@ -395,6 +449,14 @@ pub fn bundle_overhead(
             len: rotations as u32,
             head: d,
         },
+        delta: delta_events.map(|n| DeltaBlock {
+            base: LogRef {
+                len: (rotations - n) as u32,
+                head: d,
+            },
+            events: events[rotations - n..].to_vec(),
+            current_public_key: z(sizes.op_pk),
+        }),
         material: material.then(|| SelfAuthBlock {
             inception: InceptionRecord {
                 first_public_key: z(sizes.op_pk),
@@ -402,7 +464,7 @@ pub fn bundle_overhead(
                 metadata: z(metadata_len),
             },
             inception_sig: z(sizes.op_sig),
-            rotations: events,
+            rotations: events.clone(),
             current_public_key: z(sizes.op_pk),
         }),
         payload,
@@ -731,14 +793,43 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
         len: len as u32,
         head: c.digest()?,
     };
-    let material = if c.null()? {
-        None
+    let (material, delta) = if c.null()? {
+        (None, None)
+    } else if c.peek()? >> 5 == 4 {
+        if c.array()? != 4 {
+            return Err(WireError::Malformed);
+        }
+        let base_len = c.uint()?;
+        if base_len > crate::keylog::MAX_KEY_EVENTS as u64 {
+            return Err(WireError::Malformed);
+        }
+        let base = LogRef {
+            len: base_len as u32,
+            head: c.digest()?,
+        };
+        let current_public_key = c.bstr()?;
+        let n = c.array()?;
+        if n > crate::keylog::MAX_KEY_EVENTS as u64 {
+            return Err(WireError::Malformed);
+        }
+        let mut events = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            events.push(c.event()?);
+        }
+        (
+            None,
+            Some(DeltaBlock {
+                base,
+                events,
+                current_public_key,
+            }),
+        )
     } else {
         let (inner_suite, block) = decode_self_auth(c.string(2)?)?;
         if inner_suite != alg_suite {
             return Err(WireError::Malformed);
         }
-        Some(block)
+        (Some(block), None)
     };
     let payload = match c.uint()? {
         0 => Payload::Plain(c.bstr()?),
@@ -756,6 +847,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
             name,
             log_ref,
             material,
+            delta,
             payload,
             bib: Bib { signature },
         },

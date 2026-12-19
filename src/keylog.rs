@@ -101,6 +101,22 @@ pub struct LogRef {
     pub head: Digest,
 }
 
+/// The part of a key log a receiver that already holds `base` lacks: the
+/// rotation events after it and the current operational key. Carried in
+/// delta bundles instead of the full [`SelfAuthBlock`], it omits the
+/// inception record and its signature, which are most of the bytes. The
+/// receiver rebuilds the full log from its stored prefix and validates it
+/// as if the full material had arrived.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaBlock {
+    /// The log this delta extends: length and head hash.
+    pub base: LogRef,
+    /// Events `base.len + 1` onward.
+    pub events: Vec<KeyEvent>,
+    /// The current operational public key.
+    pub current_public_key: Vec<u8>,
+}
+
 /// The identity material: everything a verifier needs to establish binding
 /// with nothing in hand. Carried in full bundles, omitted from compact ones.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -468,6 +484,28 @@ impl<S: SignatureScheme> Identity<S> {
     /// Restore the sequence counter (after a restart).
     pub fn set_next_seq(&self, n: u64) {
         self.next_seq.set(n);
+    }
+
+    /// The events a receiver holding `base` lacks, or `None` if `base` is not
+    /// a prefix of this identity's log (send full material then).
+    pub fn delta_since(&self, base: &LogRef) -> Option<DeltaBlock> {
+        let k = base.len as usize;
+        if k > self.rotations.len() {
+            return None;
+        }
+        let head = if k == 0 {
+            self.node_id
+        } else {
+            self.rotations[k - 1].hash()
+        };
+        if head != base.head {
+            return None;
+        }
+        Some(DeltaBlock {
+            base: *base,
+            events: self.rotations[k..].to_vec(),
+            current_public_key: self.current_public_key.clone(),
+        })
     }
 
     /// The identity material to attach to full bundles.

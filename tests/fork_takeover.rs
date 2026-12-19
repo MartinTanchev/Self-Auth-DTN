@@ -48,6 +48,7 @@ fn bundle_with_log(
         lifetime: DEFAULT_LIFETIME,
         name: SourceName::SelfCertifying,
         log_ref,
+        delta: None,
         material: Some(SelfAuthBlock {
             inception: holder.inception().clone(),
             inception_sig: holder.inception_sig().to_vec(),

@@ -5,7 +5,7 @@
 //! Run with:  cargo run --example overhead
 
 use self_auth_dtn::crypto::sizes::*;
-use self_auth_dtn::wire::{bundle_overhead, SuiteSizes, PQ65_SIZES, PQ_SIZES};
+use self_auth_dtn::wire::{bundle_overhead, delta_overhead, SuiteSizes, PQ65_SIZES, PQ_SIZES};
 
 /// A classical baseline with the same framing: Ed25519 everywhere, X25519.
 const CLASSICAL: SuiteSizes = SuiteSizes {
@@ -34,7 +34,7 @@ fn main() {
         bundle_overhead(s, rot, full, META, payload, conf)
     };
 
-    println!("self-auth-dtn: bytes a bundle adds to its payload (wire v3)");
+    println!("self-auth-dtn: bytes a bundle adds to its payload (wire v4)");
     println!("PQ = ML-DSA-87 + LM-OTS + ML-KEM-1024 (category 5)\n");
     println!(
         "  {:<44} {:>8} {:>10} {:>9}",
@@ -50,6 +50,15 @@ fn main() {
             &format!("full, {k} rotation(s) carried"),
             o(&PQ_SIZES, k, true, 1024, false),
             o(&CLASSICAL, k, true, 1024, false),
+        );
+    }
+    // After a rotation, receivers holding the earlier log need only the new
+    // events and the current key.
+    for k in [1usize, 2] {
+        row(
+            &format!("delta, {k} new event(s) (earlier log held)"),
+            delta_overhead(&PQ_SIZES, k, 1024, false),
+            delta_overhead(&CLASSICAL, k, 1024, false),
         );
     }
     // From the first rotation on, the current operational key travels in

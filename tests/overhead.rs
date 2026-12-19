@@ -80,3 +80,27 @@ fn real_bundles_verify_full_and_compact() {
     rx.accept::<MlDsa87>(&s.send_plain_with(b"compact", false))
         .unwrap();
 }
+
+#[test]
+fn computed_delta_overhead_matches_real_bundles() {
+    let payload = vec![0xABu8; 1024];
+    for (rotations, events) in [(1u8, 1usize), (3, 1), (3, 2)] {
+        let mut id = Identity::<MlDsa87>::incept(&[1u8; 32], &[2u8; 32], b"metadata-16-byte");
+        let mut bases = vec![id.log_ref()];
+        for i in 0..rotations {
+            id.rotate(&[10 + i; 32], &[100 + i; 32]);
+            bases.push(id.log_ref());
+        }
+        id.set_next_seq(4_096);
+        let mut s = Sender::new(&id, SourceName::SelfCertifying);
+        s.set_time(1_900_000_000);
+        let base = bases[rotations as usize - events];
+        let bundle = s.send_plain_since(&payload, &base);
+        assert_eq!(bundle.delta.as_ref().unwrap().events.len(), events);
+        assert_eq!(
+            encode_bundle(&bundle, MlDsa87::SUITE).len() - payload.len(),
+            delta_overhead(&PQ_SIZES, events, payload.len(), false),
+            "rotations {rotations}, events {events}"
+        );
+    }
+}

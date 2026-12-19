@@ -62,8 +62,8 @@ pub mod prelude {
     #[cfg(feature = "mock")]
     pub use crate::kem::MockKem;
     pub use crate::keylog::{
-        validate_material, verify_duplicity, ChainState, DuplicityEvidence, Identity, KeyEvent,
-        LogRef, SelfAuthBlock, VerifyError,
+        validate_material, verify_duplicity, ChainState, DeltaBlock, DuplicityEvidence, Identity,
+        KeyEvent, LogRef, SelfAuthBlock, VerifyError,
     };
     pub use crate::naming::SourceName;
     pub use crate::rng::{CryptoRngCore, SeededRng};
@@ -75,9 +75,9 @@ pub mod prelude {
     };
     pub use crate::wire::{
         adu_kind, bundle_overhead, decode_bcb, decode_bulletin, decode_bundle, decode_duplicity,
-        decode_self_auth, encode_bcb, encode_bulletin, encode_bundle, encode_duplicity,
-        encode_self_auth, suite_sizes, SuiteSizes, WireError, ADU_BULLETIN, ADU_BUNDLE,
-        ADU_DUPLICITY, PQ65_SIZES, PQ_SIZES, SUITE_ML_DSA_65_LMOTS_SHA384,
+        decode_self_auth, delta_overhead, encode_bcb, encode_bulletin, encode_bundle,
+        encode_duplicity, encode_self_auth, suite_sizes, SuiteSizes, WireError, ADU_BULLETIN,
+        ADU_BUNDLE, ADU_DUPLICITY, PQ65_SIZES, PQ_SIZES, SUITE_ML_DSA_65_LMOTS_SHA384,
         SUITE_ML_DSA_87_LMOTS_SHA384, SUITE_MOCK, WIRE_VERSION,
     };
 

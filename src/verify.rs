@@ -38,7 +38,7 @@ use crate::hash::{h, h_parts, Digest};
 use crate::identity::{InceptionRecord, NodeId};
 use crate::kem::KemScheme;
 use crate::keylog::{validate_material, ChainState, Identity, KeyEvent};
-pub use crate::keylog::{DuplicityEvidence, LogRef, SelfAuthBlock, VerifyError};
+pub use crate::keylog::{DeltaBlock, DuplicityEvidence, LogRef, SelfAuthBlock, VerifyError};
 use crate::naming::SourceName;
 use crate::rng::CryptoRngCore;
 use crate::trust::{Applied, MemberRecord, TrustError, TrustStore};
@@ -137,8 +137,11 @@ pub struct Bundle {
     pub name: SourceName,
     /// The key log that signed this bundle.
     pub log_ref: LogRef,
-    /// The identity material (full bundle), or `None` (compact bundle).
+    /// The identity material (full bundle), or `None` (compact or delta).
     pub material: Option<SelfAuthBlock>,
+    /// The events after a log the receiver holds (delta bundle). Never set
+    /// together with `material`.
+    pub delta: Option<DeltaBlock>,
     pub payload: Payload,
     pub bib: Bib,
 }
@@ -199,9 +202,9 @@ impl Bundle {
             && self.created.time.saturating_add(self.lifetime) < now
     }
 
-    /// Whether this bundle omits the identity material.
+    /// Whether this bundle carries no identity material at all.
     pub fn is_compact(&self) -> bool {
-        self.material.is_none()
+        self.material.is_none() && self.delta.is_none()
     }
 
     /// Rough in-memory size, for queue budgets.
@@ -219,7 +222,18 @@ impl Bundle {
                         .sum::<usize>()
             })
             .unwrap_or(0);
-        200 + m + self.payload.size() + self.bib.signature.len()
+        let d = self
+            .delta
+            .as_ref()
+            .map(|d| {
+                d.current_public_key.len()
+                    + d.events
+                        .iter()
+                        .map(|e| e.revealed_public_key.len() + e.signature.len() + 160)
+                        .sum::<usize>()
+            })
+            .unwrap_or(0);
+        200 + m + d + self.payload.size() + self.bib.signature.len()
     }
 }
 
@@ -237,9 +251,9 @@ fn check_ipn(name: &SourceName, inception: &InceptionRecord) -> Result<(), Verif
     Ok(())
 }
 
-/// Verify a full bundle's binding with nothing in hand. A compact bundle
-/// cannot be verified this way ([`VerifyError::MaterialRequired`]); give it
-/// to a [`Receiver`] that holds its key log.
+/// Verify a full bundle's binding with nothing in hand. A compact or delta
+/// bundle cannot be verified this way ([`VerifyError::MaterialRequired`]);
+/// give it to a [`Receiver`] that holds its key log.
 pub fn verify_binding<S: SignatureScheme>(
     bundle: &Bundle,
 ) -> Result<(NodeId, ChainState), VerifyError> {
@@ -383,7 +397,35 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
         self.schedule.next(self.id.rotation_count() as u32)
     }
 
+    /// What a bundle for a receiver holding `base` should carry: nothing if
+    /// it holds the current log, the delta if `base` is a prefix of it, the
+    /// full material otherwise.
+    fn carried_since(&self, base: &LogRef) -> Carried {
+        if *base == self.id.log_ref() {
+            Carried::Nothing
+        } else {
+            match self.id.delta_since(base) {
+                Some(d) => Carried::Delta(d),
+                None => Carried::Full,
+            }
+        }
+    }
+
     fn finish(&self, payload: Payload, material: bool) -> Bundle {
+        let carried = if material {
+            Carried::Full
+        } else {
+            Carried::Nothing
+        };
+        self.finish_with(payload, carried)
+    }
+
+    fn finish_with(&self, payload: Payload, carried: Carried) -> Bundle {
+        let (material, delta) = match carried {
+            Carried::Nothing => (None, None),
+            Carried::Full => (Some(self.id.material()), None),
+            Carried::Delta(d) => (None, Some(d)),
+        };
         let mut bundle = Bundle {
             source_id: self.id.node_id(),
             created: Creation {
@@ -393,7 +435,8 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
             lifetime: self.lifetime,
             name: self.name.clone(),
             log_ref: self.id.log_ref(),
-            material: material.then(|| self.id.material()),
+            material,
+            delta,
             payload,
             bib: Bib {
                 signature: Vec::new(),
@@ -415,6 +458,31 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
     pub fn send_plain_with(&mut self, payload: &[u8], material: bool) -> Bundle {
         let _ = self.policy_wants_material();
         self.finish(Payload::Plain(payload.to_vec()), material)
+    }
+
+    /// An authenticated bundle for receivers that hold the key log `base`
+    /// (for example the log before the latest rotation): it carries only the
+    /// events they lack. Falls back to compact if `base` is the current log
+    /// and to full material if it is not a prefix of it. Counts toward the
+    /// policy's schedule.
+    pub fn send_plain_since(&mut self, payload: &[u8], base: &LogRef) -> Bundle {
+        let _ = self.policy_wants_material();
+        let carried = self.carried_since(base);
+        self.finish_with(Payload::Plain(payload.to_vec()), carried)
+    }
+
+    /// As [`Sender::send_plain_since`], confidential.
+    pub fn send_confidential_since<K: KemScheme, R: CryptoRngCore>(
+        &mut self,
+        trust: &TrustStore,
+        destination: &NodeId,
+        payload: &[u8],
+        rng: &mut R,
+        base: &LogRef,
+    ) -> Result<Bundle, SendError> {
+        let _ = self.policy_wants_material();
+        let carried = self.carried_since(base);
+        self.confidential_with::<K, R>(trust, destination, payload, rng, carried)
     }
 
     /// An authenticated *and confidential* bundle. Requires the destination's
@@ -452,6 +520,22 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
         rng: &mut R,
         material: bool,
     ) -> Result<Bundle, SendError> {
+        let carried = if material {
+            Carried::Full
+        } else {
+            Carried::Nothing
+        };
+        self.confidential_with::<K, R>(trust, destination, payload, rng, carried)
+    }
+
+    fn confidential_with<K: KemScheme, R: CryptoRngCore>(
+        &self,
+        trust: &TrustStore,
+        destination: &NodeId,
+        payload: &[u8],
+        rng: &mut R,
+        carried: Carried,
+    ) -> Result<Bundle, SendError> {
         let (kem_epoch, dest_kem) = trust
             .kem_key_for(destination)
             .ok_or(SendError::NoDestinationKey)?;
@@ -460,15 +544,22 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
         let aad = bcb_aad(&self.id.node_id(), kem_epoch, &kem_ciphertext);
         let sealed_payload = aead::seal(&shared, &BCB_NONCE, &aad, payload);
         crate::wipe::wipe(&mut shared);
-        Ok(self.finish(
+        Ok(self.finish_with(
             Payload::Confidential(Bcb {
                 kem_ciphertext,
                 kem_epoch,
                 sealed_payload,
             }),
-            material,
+            carried,
         ))
     }
+}
+
+/// What a sent bundle carries of the key log.
+enum Carried {
+    Nothing,
+    Full,
+    Delta(DeltaBlock),
 }
 
 // ---------------------------------------------------------------------------
@@ -822,6 +913,34 @@ impl<K: KemScheme> Receiver<K> {
         }
     }
 
+    /// The full material a delta describes, from the full log stored for
+    /// `node_id`: its first `base.len` events (which must end in
+    /// `base.head`) followed by the delta's. `None` if the stored log does
+    /// not reach the base or is only a light watermark.
+    fn rebuild_delta(&self, node_id: &NodeId, d: &DeltaBlock) -> Option<SelfAuthBlock> {
+        let full = self.logs.get(node_id)?.full.as_ref()?;
+        let k = d.base.len as usize;
+        if k > full.events.len() {
+            return None;
+        }
+        let head = if k == 0 {
+            *node_id
+        } else {
+            full.events[k - 1].hash()
+        };
+        if head != d.base.head {
+            return None;
+        }
+        let mut rotations = full.events[..k].to_vec();
+        rotations.extend(d.events.iter().cloned());
+        Some(SelfAuthBlock {
+            inception: full.inception.clone(),
+            inception_sig: full.inception_sig.clone(),
+            rotations,
+            current_public_key: d.current_public_key.clone(),
+        })
+    }
+
     /// Compare a validated presented log with the one held for `node_id`.
     fn check_log(&self, node_id: &NodeId, m: &SelfAuthBlock, state: &ChainState) -> LogCheck {
         let seen = match self.logs.get(node_id) {
@@ -886,7 +1005,31 @@ impl<K: KemScheme> Receiver<K> {
         }
         let protected = bundle.protected_bytes(S::SUITE);
 
-        match &bundle.material {
+        // A delta is rebuilt into full material from the stored prefix and
+        // then checked exactly like full material.
+        let rebuilt;
+        let material = match (&bundle.material, &bundle.delta) {
+            (Some(_), Some(_)) => return Err(VerifyError::LogRefMismatch),
+            (Some(m), None) => Some(m),
+            (None, Some(d)) => match self.rebuild_delta(&node_id, d) {
+                Some(b) => {
+                    rebuilt = b;
+                    Some(&rebuilt)
+                }
+                None => {
+                    if let Some(s) = self.logs.get(&node_id) {
+                        if bundle.log_ref.len < s.len {
+                            return Err(VerifyError::StaleKeyLog);
+                        }
+                    }
+                    self.queue_pending(link, bundle, now);
+                    return Err(VerifyError::MaterialRequired);
+                }
+            },
+            (None, None) => None,
+        };
+
+        match material {
             Some(m) => {
                 // Fast path: the log we already hold in full, presented again.
                 let known = self.logs.get(&node_id).and_then(|s| {
