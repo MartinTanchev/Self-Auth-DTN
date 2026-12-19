@@ -42,6 +42,7 @@ pub mod kem;
 pub mod keylog;
 pub mod lmots;
 pub mod naming;
+pub mod persist;
 pub mod rng;
 pub mod trust;
 #[cfg(feature = "ud3tn")]
@@ -66,6 +67,7 @@ pub mod prelude {
         KeyEvent, LogRef, SelfAuthBlock, VerifyError,
     };
     pub use crate::naming::SourceName;
+    pub use crate::persist::SnapshotError;
     pub use crate::rng::{CryptoRngCore, SeededRng};
     pub use crate::trust::{Applied, MemberRecord, OwnershipConflict, TrustError, TrustStore};
     pub use crate::verify::{

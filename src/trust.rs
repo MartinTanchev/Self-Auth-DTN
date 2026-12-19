@@ -28,6 +28,8 @@ use crate::bulletin::{Bulletin, BulletinBody, RevocationReason};
 use crate::crypto::SignatureScheme;
 use crate::identity::NodeId;
 use crate::naming::SourceName;
+use crate::persist::{opt, put_opt};
+use crate::wire::{put_array, put_bstr, put_tstr, put_uint, Cur, WireError};
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Ownership conflicts remembered (oldest dropped beyond this).
@@ -539,5 +541,227 @@ impl TrustStore {
 
     pub fn own_collective(&self) -> &str {
         &self.own_collective
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
+
+impl TrustStore {
+    /// Everything this store knows, for restoring after a restart
+    /// ([`TrustStore::restore`]). See [`crate::persist`].
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut body = Vec::new();
+        self.encode_body(&mut body);
+        crate::persist::seal(crate::persist::KIND_TRUST, &body)
+    }
+
+    /// Rebuild a store from [`TrustStore::snapshot`] output.
+    pub fn restore(bytes: &[u8]) -> Result<Self, crate::persist::SnapshotError> {
+        let body = crate::persist::open(crate::persist::KIND_TRUST, bytes)?;
+        let mut c = Cur::new(body);
+        let t = Self::decode_body(&mut c)?;
+        c.done()?;
+        Ok(t)
+    }
+
+    pub(crate) fn encode_body(&self, buf: &mut Vec<u8>) {
+        put_array(buf, 9);
+        put_tstr(buf, &self.own_collective);
+        put_array(buf, self.roots.len() as u64);
+        for (name, key) in &self.roots {
+            put_array(buf, 2);
+            put_tstr(buf, name);
+            put_bstr(buf, key);
+        }
+        put_array(buf, self.members.len() as u64);
+        for (id, r) in &self.members {
+            put_array(buf, 5);
+            put_bstr(buf, id);
+            put_tstr(buf, &r.collective);
+            put_opt(buf, r.ipn);
+            put_array(buf, r.kem_keys.len() as u64);
+            for (epoch, key) in &r.kem_keys {
+                put_array(buf, 2);
+                put_uint(buf, *epoch);
+                put_bstr(buf, key);
+            }
+            put_uint(buf, r.expires_at);
+        }
+        put_array(buf, self.revoked.len() as u64);
+        for (id, entries) in &self.revoked {
+            put_array(buf, 2);
+            put_bstr(buf, id);
+            put_array(buf, entries.len() as u64);
+            for e in entries {
+                put_array(buf, 3);
+                put_uint(buf, e.reason.wire_tag());
+                put_tstr(buf, &e.issuer);
+                put_uint(buf, e.effective_at);
+            }
+        }
+        put_array(buf, self.suspect.len() as u64);
+        for (id, spans) in &self.suspect {
+            put_array(buf, 2);
+            put_bstr(buf, id);
+            put_array(buf, spans.len() as u64);
+            for (onset, cleared) in spans {
+                put_array(buf, 2);
+                put_uint(buf, *onset);
+                put_uint(buf, *cleared);
+            }
+        }
+        put_array(buf, self.contested.len() as u64);
+        for (id, names) in &self.contested {
+            put_array(buf, 2);
+            put_bstr(buf, id);
+            put_array(buf, names.len() as u64);
+            for n in names {
+                put_tstr(buf, n);
+            }
+        }
+        put_array(buf, self.conflicts.len() as u64);
+        for c in &self.conflicts {
+            put_array(buf, 2);
+            put_bstr(buf, &c.node_id);
+            put_tstr(buf, &c.displaced);
+        }
+        put_array(buf, self.seen_seq.len() as u64);
+        for ((issuer, subject), seq) in &self.seen_seq {
+            put_array(buf, 3);
+            put_tstr(buf, issuer);
+            match subject {
+                SubjectKey::Node(id) => put_bstr(buf, id),
+                SubjectKey::Peer(name) => put_tstr(buf, name),
+            }
+            put_uint(buf, *seq);
+        }
+        put_array(buf, self.peers.len() as u64);
+        for p in &self.peers {
+            put_tstr(buf, p);
+        }
+    }
+
+    pub(crate) fn decode_body(c: &mut Cur<'_>) -> Result<Self, WireError> {
+        let pair = |c: &mut Cur<'_>| -> Result<(), WireError> {
+            if c.array()? != 2 {
+                return Err(WireError::Malformed);
+            }
+            Ok(())
+        };
+        if c.array()? != 9 {
+            return Err(WireError::Malformed);
+        }
+        let own_collective = c.text()?;
+        let mut roots = BTreeMap::new();
+        for _ in 0..c.array()? {
+            pair(c)?;
+            let name = c.text()?;
+            roots.insert(name, c.bstr()?);
+        }
+        if !roots.contains_key(&own_collective) {
+            return Err(WireError::Malformed);
+        }
+        let mut members = BTreeMap::new();
+        for _ in 0..c.array()? {
+            if c.array()? != 5 {
+                return Err(WireError::Malformed);
+            }
+            let id = c.digest()?;
+            let collective = c.text()?;
+            let ipn = opt(c)?;
+            let mut kem_keys = BTreeMap::new();
+            for _ in 0..c.array()? {
+                pair(c)?;
+                let epoch = c.uint()?;
+                kem_keys.insert(epoch, c.bstr()?);
+            }
+            let expires_at = c.uint()?;
+            members.insert(
+                id,
+                MemberRecord {
+                    collective,
+                    ipn,
+                    kem_keys,
+                    expires_at,
+                },
+            );
+        }
+        let mut revoked = BTreeMap::new();
+        for _ in 0..c.array()? {
+            pair(c)?;
+            let id = c.digest()?;
+            let mut entries = Vec::new();
+            for _ in 0..c.array()? {
+                if c.array()? != 3 {
+                    return Err(WireError::Malformed);
+                }
+                let reason = RevocationReason::from_tag(c.uint()?).ok_or(WireError::Malformed)?;
+                entries.push(RevokedEntry {
+                    reason,
+                    issuer: c.text()?,
+                    effective_at: c.uint()?,
+                });
+            }
+            revoked.insert(id, entries);
+        }
+        let mut suspect = BTreeMap::new();
+        for _ in 0..c.array()? {
+            pair(c)?;
+            let id = c.digest()?;
+            let mut spans = Vec::new();
+            for _ in 0..c.array()? {
+                pair(c)?;
+                spans.push((c.uint()?, c.uint()?));
+            }
+            suspect.insert(id, spans);
+        }
+        let mut contested = BTreeMap::new();
+        for _ in 0..c.array()? {
+            pair(c)?;
+            let id = c.digest()?;
+            let mut names = BTreeSet::new();
+            for _ in 0..c.array()? {
+                names.insert(c.text()?);
+            }
+            contested.insert(id, names);
+        }
+        let mut conflicts = VecDeque::new();
+        for _ in 0..c.array()? {
+            pair(c)?;
+            conflicts.push_back(OwnershipConflict {
+                node_id: c.digest()?,
+                displaced: c.text()?,
+            });
+        }
+        let mut seen_seq = BTreeMap::new();
+        for _ in 0..c.array()? {
+            if c.array()? != 3 {
+                return Err(WireError::Malformed);
+            }
+            let issuer = c.text()?;
+            let subject = if c.peek()? >> 5 == 2 {
+                SubjectKey::Node(c.digest()?)
+            } else {
+                SubjectKey::Peer(c.text()?)
+            };
+            seen_seq.insert((issuer, subject), c.uint()?);
+        }
+        let mut peers = BTreeSet::new();
+        for _ in 0..c.array()? {
+            peers.insert(c.text()?);
+        }
+        Ok(TrustStore {
+            own_collective,
+            roots,
+            members,
+            revoked,
+            suspect,
+            contested,
+            conflicts,
+            seen_seq,
+            peers,
+        })
     }
 }

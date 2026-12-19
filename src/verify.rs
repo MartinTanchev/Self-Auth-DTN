@@ -40,8 +40,13 @@ use crate::kem::KemScheme;
 use crate::keylog::{validate_material, ChainState, Identity, KeyEvent};
 pub use crate::keylog::{DeltaBlock, DuplicityEvidence, LogRef, SelfAuthBlock, VerifyError};
 use crate::naming::SourceName;
+use crate::persist::{opt, put_opt};
 use crate::rng::CryptoRngCore;
 use crate::trust::{Applied, MemberRecord, TrustError, TrustStore};
+use crate::wire::{
+    decode_bcb, decode_bundle, decode_duplicity, encode_bcb, encode_bundle, encode_duplicity,
+    put_array, put_bstr, put_event, put_uint, Cur, WireError,
+};
 use alloc::collections::{BTreeMap, VecDeque};
 
 /// The AEAD nonce. Every bundle encrypts under a fresh one-time key from its
@@ -1699,5 +1704,419 @@ impl SeenCache {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Snapshots
+// ---------------------------------------------------------------------------
+
+/// Suite tag used for bundles and evidence stored inside a snapshot. The
+/// snapshot does not verify anything on restore; the suite is only framing.
+const SNAPSHOT_SUITE: u64 = 0;
+
+fn put_name(buf: &mut Vec<u8>, name: &SourceName) {
+    match name {
+        SourceName::SelfCertifying => {
+            put_uint(buf, 0);
+            put_uint(buf, 0);
+        }
+        SourceName::Ipn(n) => {
+            put_uint(buf, 1);
+            put_uint(buf, *n);
+        }
+    }
+}
+
+fn name(c: &mut Cur<'_>) -> Result<SourceName, WireError> {
+    match (c.uint()?, c.uint()?) {
+        (0, 0) => Ok(SourceName::SelfCertifying),
+        (1, n) => Ok(SourceName::Ipn(n)),
+        _ => Err(WireError::Malformed),
+    }
+}
+
+impl SeenCache {
+    fn encode(&self, buf: &mut Vec<u8>) {
+        put_array(buf, 2);
+        put_uint(buf, self.tick);
+        put_array(buf, self.entries.len() as u64);
+        for (id, (t, exp)) in &self.entries {
+            put_array(buf, 5);
+            put_bstr(buf, &id.source);
+            put_uint(buf, id.time);
+            put_uint(buf, id.seq);
+            put_uint(buf, *t);
+            put_opt(buf, *exp);
+        }
+    }
+
+    fn decode(c: &mut Cur<'_>, max: usize) -> Result<Self, WireError> {
+        if c.array()? != 2 {
+            return Err(WireError::Malformed);
+        }
+        let mut s = SeenCache::new(max);
+        s.tick = c.uint()?;
+        let mut entries = Vec::new();
+        for _ in 0..c.array()? {
+            if c.array()? != 5 {
+                return Err(WireError::Malformed);
+            }
+            let id = BundleId {
+                source: c.digest()?,
+                time: c.uint()?,
+                seq: c.uint()?,
+            };
+            entries.push((c.uint()?, id, opt(c)?));
+        }
+        // Re-insert oldest first, so the count bound drops the oldest if the
+        // restored limit is smaller.
+        entries.sort_by_key(|e| e.0);
+        for (t, id, exp) in entries {
+            if s.max == 0 {
+                break;
+            }
+            s.entries.insert(id, (t, exp));
+            s.order.insert(t, id);
+            if let Some(e) = exp {
+                s.by_expiry.insert((e, t), id);
+            }
+            s.tick = s.tick.max(t);
+            while s.entries.len() > s.max {
+                match s.order.values().next().copied() {
+                    Some(old) => s.remove(&old),
+                    None => break,
+                }
+            }
+        }
+        Ok(s)
+    }
+}
+
+impl<K: KemScheme> Receiver<K> {
+    /// Everything this receiver knows except its KEM decapsulation keys: the
+    /// trust store, key-log watermarks (full and light), held and pending
+    /// bundles, fork evidence and unsent reports, the bundles already seen,
+    /// and the link buckets. Restore with [`Receiver::restore`]. See
+    /// [`crate::persist`].
+    pub fn snapshot(&self) -> Vec<u8> {
+        let mut b = Vec::new();
+        put_array(&mut b, 9);
+        self.trust.encode_body(&mut b);
+        put_uint(&mut b, self.tick);
+
+        put_array(&mut b, self.logs.len() as u64);
+        for (id, s) in &self.logs {
+            put_array(&mut b, 5);
+            put_bstr(&mut b, id);
+            put_uint(&mut b, s.len as u64);
+            put_bstr(&mut b, &s.head);
+            put_uint(&mut b, s.last_used);
+            match &s.full {
+                None => b.push(crate::wire::CBOR_NULL),
+                Some(f) => {
+                    put_array(&mut b, 4);
+                    put_array(&mut b, 3);
+                    put_bstr(&mut b, &f.inception.first_public_key);
+                    put_bstr(&mut b, &f.inception.next_commitment);
+                    put_bstr(&mut b, &f.inception.metadata);
+                    put_bstr(&mut b, &f.inception_sig);
+                    put_array(&mut b, f.events.len() as u64);
+                    for e in &f.events {
+                        put_event(&mut b, e);
+                    }
+                    put_bstr(&mut b, &f.current_pk);
+                }
+            }
+        }
+
+        put_array(&mut b, self.held.len() as u64);
+        for (id, q) in &self.held {
+            put_array(&mut b, 2);
+            put_bstr(&mut b, id);
+            put_array(&mut b, q.len() as u64);
+            for e in q {
+                put_array(&mut b, 8);
+                put_opt(&mut b, e.received_at);
+                put_name(&mut b, &e.name);
+                match &e.payload {
+                    HeldPayload::Plain(p) => {
+                        put_uint(&mut b, 0);
+                        put_bstr(&mut b, p);
+                    }
+                    HeldPayload::Sealed(bcb) => {
+                        put_uint(&mut b, 1);
+                        put_bstr(&mut b, &encode_bcb(bcb));
+                    }
+                }
+                put_uint(&mut b, e.size as u64);
+                put_uint(&mut b, e.seq);
+                put_uint(&mut b, e.link);
+            }
+        }
+
+        put_array(&mut b, self.pending.len() as u64);
+        for p in &self.pending {
+            put_array(&mut b, 4);
+            put_bstr(&mut b, &encode_bundle(&p.bundle, SNAPSHOT_SUITE));
+            put_opt(&mut b, p.now);
+            put_uint(&mut b, p.size as u64);
+            put_uint(&mut b, p.link);
+        }
+
+        put_array(&mut b, self.forks.len() as u64);
+        for (id, ev) in &self.forks {
+            put_array(&mut b, 2);
+            put_bstr(&mut b, id);
+            match ev {
+                Some(ev) => put_bstr(&mut b, &encode_duplicity(ev, SNAPSHOT_SUITE)),
+                None => b.push(crate::wire::CBOR_NULL),
+            }
+        }
+
+        self.seen.encode(&mut b);
+
+        put_array(&mut b, self.reports.len() as u64);
+        for ev in &self.reports {
+            put_bstr(&mut b, &encode_duplicity(ev, SNAPSHOT_SUITE));
+        }
+
+        put_array(&mut b, self.buckets.len() as u64);
+        for (link, (credit, last)) in &self.buckets {
+            put_array(&mut b, 3);
+            put_uint(&mut b, *link);
+            put_uint(&mut b, *credit);
+            put_uint(&mut b, *last);
+        }
+        crate::persist::seal(crate::persist::KIND_RECEIVER, &b)
+    }
+
+    /// Rebuild a receiver from [`Receiver::snapshot`] output, with the
+    /// permanent decapsulation key (epoch 0) and `limits`; add per-epoch keys
+    /// with [`Receiver::add_epoch_key`] as at start-up. If `limits` are
+    /// tighter than when the snapshot was taken, the restored state is
+    /// trimmed to them the same way it is trimmed while running.
+    pub fn restore(
+        bytes: &[u8],
+        decap_key: K::DecapKey,
+        limits: ReceiverLimits,
+    ) -> Result<Self, crate::persist::SnapshotError> {
+        let body = crate::persist::open(crate::persist::KIND_RECEIVER, bytes)?;
+        let mut c = Cur::new(body);
+        if c.array()? != 9 {
+            return Err(crate::persist::SnapshotError::Malformed);
+        }
+        let trust = TrustStore::decode_body(&mut c)?;
+        let mut rx = Receiver::with_limits(trust, decap_key, limits);
+        rx.tick = c.uint()?;
+
+        for _ in 0..c.array()? {
+            if c.array()? != 5 {
+                return Err(crate::persist::SnapshotError::Malformed);
+            }
+            let id = c.digest()?;
+            let len = c.uint()?;
+            if len > crate::keylog::MAX_KEY_EVENTS as u64 {
+                return Err(crate::persist::SnapshotError::Malformed);
+            }
+            let head = c.digest()?;
+            let last_used = c.uint()?;
+            let full = if c.null()? {
+                None
+            } else {
+                if c.array()? != 4 || c.array()? != 3 {
+                    return Err(crate::persist::SnapshotError::Malformed);
+                }
+                let inception = InceptionRecord {
+                    first_public_key: c.bstr()?,
+                    next_commitment: c.digest()?,
+                    metadata: c.bstr()?,
+                };
+                let inception_sig = c.bstr()?;
+                let n = c.array()?;
+                if n != len {
+                    return Err(crate::persist::SnapshotError::Malformed);
+                }
+                let mut events = Vec::new();
+                for _ in 0..n {
+                    events.push(c.event()?);
+                }
+                Some(Box::new(KnownLog {
+                    inception,
+                    inception_sig,
+                    events,
+                    current_pk: c.bstr()?,
+                }))
+            };
+            if rx.lru.contains_key(&last_used) {
+                return Err(crate::persist::SnapshotError::Malformed);
+            }
+            rx.lru.insert(last_used, id);
+            if full.is_some() {
+                rx.lru_full.insert(last_used, id);
+                rx.full_logs += 1;
+            }
+            rx.tick = rx.tick.max(last_used);
+            rx.logs.insert(
+                id,
+                SeenLog {
+                    len: len as u32,
+                    head,
+                    last_used,
+                    full,
+                },
+            );
+        }
+
+        for _ in 0..c.array()? {
+            if c.array()? != 2 {
+                return Err(crate::persist::SnapshotError::Malformed);
+            }
+            let id = c.digest()?;
+            let mut q = VecDeque::new();
+            for _ in 0..c.array()? {
+                if c.array()? != 8 {
+                    return Err(crate::persist::SnapshotError::Malformed);
+                }
+                let received_at = opt(&mut c)?;
+                let name = name(&mut c)?;
+                let payload = match c.uint()? {
+                    0 => HeldPayload::Plain(c.bstr()?),
+                    1 => HeldPayload::Sealed(decode_bcb(c.string(2)?)?),
+                    _ => return Err(crate::persist::SnapshotError::Malformed),
+                };
+                let size = c.uint()? as usize;
+                let seq = c.uint()?;
+                let link = c.uint()?;
+                if rx.held_order.contains_key(&seq) {
+                    return Err(crate::persist::SnapshotError::Malformed);
+                }
+                rx.held_order.insert(seq, id);
+                rx.held_by_link.insert((link, seq), id);
+                *rx.link_held_bytes.entry(link).or_default() += size;
+                rx.held_bytes += size;
+                rx.tick = rx.tick.max(seq);
+                q.push_back(Held {
+                    received_at,
+                    name,
+                    payload,
+                    size,
+                    seq,
+                    link,
+                });
+            }
+            if !q.is_empty() {
+                rx.held.insert(id, q);
+            }
+        }
+
+        for _ in 0..c.array()? {
+            if c.array()? != 4 {
+                return Err(crate::persist::SnapshotError::Malformed);
+            }
+            let (_, bundle) = decode_bundle(c.string(2)?)?;
+            let now = opt(&mut c)?;
+            let size = c.uint()? as usize;
+            let link = c.uint()?;
+            rx.pending_bytes += size;
+            rx.pending.push_back(Pending {
+                bundle,
+                now,
+                size,
+                link,
+            });
+        }
+
+        for _ in 0..c.array()? {
+            if c.array()? != 2 {
+                return Err(crate::persist::SnapshotError::Malformed);
+            }
+            let id = c.digest()?;
+            let ev = if c.null()? {
+                None
+            } else {
+                Some(Box::new(decode_duplicity(c.string(2)?)?.1))
+            };
+            rx.forks.insert(id, ev);
+        }
+
+        rx.seen = SeenCache::decode(&mut c, limits.max_seen)?;
+
+        for _ in 0..c.array()? {
+            rx.reports.push_back(decode_duplicity(c.string(2)?)?.1);
+        }
+
+        for _ in 0..c.array()? {
+            if c.array()? != 3 {
+                return Err(crate::persist::SnapshotError::Malformed);
+            }
+            let link = c.uint()?;
+            let credit = c.uint()?;
+            rx.buckets.insert(link, (credit, c.uint()?));
+        }
+        c.done()?;
+        rx.trim_to_limits();
+        Ok(rx)
+    }
+
+    /// Bring restored state within the current limits, dropping what running
+    /// with those limits would have dropped.
+    fn trim_to_limits(&mut self) {
+        let limits = self.limits;
+        self.demote_full_logs();
+        while self.logs.len() > limits.max_watermarks {
+            let before = self.logs.len();
+            self.evict_watermarks();
+            if self.logs.len() == before {
+                break;
+            }
+        }
+        let ids: Vec<NodeId> = self.held.keys().copied().collect();
+        for id in ids {
+            while let Some((len, bytes, front)) = self.held.get(&id).map(|q| {
+                (
+                    q.len(),
+                    q.iter().map(|e| e.size).sum::<usize>(),
+                    q.front().map(|e| e.seq),
+                )
+            }) {
+                if len <= limits.max_held_per_source && bytes <= limits.max_held_bytes_per_source {
+                    break;
+                }
+                match front {
+                    Some(s) => self.drop_held(&id, s),
+                    None => break,
+                }
+            }
+        }
+        let links: Vec<LinkId> = self.link_held_bytes.keys().copied().collect();
+        for link in links {
+            while self.held_bytes_on(link) > limits.max_held_bytes_per_link {
+                let oldest = self
+                    .held_by_link
+                    .range((link, 0)..=(link, u64::MAX))
+                    .next()
+                    .map(|(&(_, s), &k)| (s, k));
+                match oldest {
+                    Some((s, k)) => self.drop_held(&k, s),
+                    None => break,
+                }
+            }
+        }
+        while self.held_bytes > limits.max_held_bytes {
+            match self.held_order.iter().next().map(|(&s, &k)| (s, k)) {
+                Some((s, k)) => self.drop_held(&k, s),
+                None => break,
+            }
+        }
+        while self.pending_bytes > limits.max_pending_bytes {
+            match self.pending.pop_front() {
+                Some(p) => self.pending_bytes -= p.size,
+                None => break,
+            }
+        }
+        while self.reports.len() > limits.max_duplicity_reports {
+            self.reports.pop_front();
+        }
     }
 }

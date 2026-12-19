@@ -94,7 +94,7 @@ pub enum WireError {
 // Encoder
 // ---------------------------------------------------------------------------
 
-fn put_head(buf: &mut Vec<u8>, major: u8, value: u64) {
+pub(crate) fn put_head(buf: &mut Vec<u8>, major: u8, value: u64) {
     let m = major << 5;
     if value < 24 {
         buf.push(m | value as u8);
@@ -113,25 +113,25 @@ fn put_head(buf: &mut Vec<u8>, major: u8, value: u64) {
     }
 }
 
-fn put_uint(buf: &mut Vec<u8>, v: u64) {
+pub(crate) fn put_uint(buf: &mut Vec<u8>, v: u64) {
     put_head(buf, 0, v);
 }
 
-fn put_bstr(buf: &mut Vec<u8>, b: &[u8]) {
+pub(crate) fn put_bstr(buf: &mut Vec<u8>, b: &[u8]) {
     put_head(buf, 2, b.len() as u64);
     buf.extend_from_slice(b);
 }
 
-fn put_tstr(buf: &mut Vec<u8>, s: &str) {
+pub(crate) fn put_tstr(buf: &mut Vec<u8>, s: &str) {
     put_head(buf, 3, s.len() as u64);
     buf.extend_from_slice(s.as_bytes());
 }
 
-fn put_array(buf: &mut Vec<u8>, len: u64) {
+pub(crate) fn put_array(buf: &mut Vec<u8>, len: u64) {
     put_head(buf, 4, len);
 }
 
-const CBOR_NULL: u8 = 0xf6;
+pub(crate) const CBOR_NULL: u8 = 0xf6;
 
 /// Encode a self-auth block as the security-context parameter bytes.
 pub fn encode_self_auth(block: &SelfAuthBlock, alg_suite: u64) -> Vec<u8> {
@@ -160,7 +160,7 @@ pub fn encode_self_auth(block: &SelfAuthBlock, alg_suite: u64) -> Vec<u8> {
     buf
 }
 
-fn put_event(buf: &mut Vec<u8>, ev: &KeyEvent) {
+pub(crate) fn put_event(buf: &mut Vec<u8>, ev: &KeyEvent) {
     put_array(buf, 6);
     put_uint(buf, ev.event_index as u64);
     put_bstr(buf, &ev.revealed_public_key);
@@ -483,23 +483,27 @@ fn shaped_overhead(
 /// header cannot request an absurd allocation.
 const MAX_LEN: u64 = 1 << 24;
 
-struct Cur<'a> {
+pub(crate) struct Cur<'a> {
     d: &'a [u8],
     p: usize,
 }
 
 impl<'a> Cur<'a> {
-    fn byte(&mut self) -> Result<u8, WireError> {
+    pub(crate) fn new(d: &'a [u8]) -> Self {
+        Cur { d, p: 0 }
+    }
+
+    pub(crate) fn byte(&mut self) -> Result<u8, WireError> {
         let b = *self.d.get(self.p).ok_or(WireError::Truncated)?;
         self.p += 1;
         Ok(b)
     }
 
-    fn peek(&self) -> Result<u8, WireError> {
+    pub(crate) fn peek(&self) -> Result<u8, WireError> {
         self.d.get(self.p).copied().ok_or(WireError::Truncated)
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], WireError> {
         if n > self.d.len() - self.p {
             return Err(WireError::Truncated);
         }
@@ -508,7 +512,7 @@ impl<'a> Cur<'a> {
         Ok(s)
     }
 
-    fn head(&mut self) -> Result<(u8, u64), WireError> {
+    pub(crate) fn head(&mut self) -> Result<(u8, u64), WireError> {
         let b = self.byte()?;
         let major = b >> 5;
         let ai = b & 0x1f;
@@ -545,7 +549,7 @@ impl<'a> Cur<'a> {
         Ok((major, value))
     }
 
-    fn uint(&mut self) -> Result<u64, WireError> {
+    pub(crate) fn uint(&mut self) -> Result<u64, WireError> {
         let (major, v) = self.head()?;
         if major != 0 {
             return Err(WireError::UnexpectedType);
@@ -553,7 +557,7 @@ impl<'a> Cur<'a> {
         Ok(v)
     }
 
-    fn string(&mut self, want_major: u8) -> Result<&'a [u8], WireError> {
+    pub(crate) fn string(&mut self, want_major: u8) -> Result<&'a [u8], WireError> {
         let (major, len) = self.head()?;
         if major != want_major {
             return Err(WireError::UnexpectedType);
@@ -564,22 +568,22 @@ impl<'a> Cur<'a> {
         self.take(len as usize)
     }
 
-    fn bstr(&mut self) -> Result<Vec<u8>, WireError> {
+    pub(crate) fn bstr(&mut self) -> Result<Vec<u8>, WireError> {
         Ok(self.string(2)?.to_vec())
     }
 
-    fn digest(&mut self) -> Result<Digest, WireError> {
+    pub(crate) fn digest(&mut self) -> Result<Digest, WireError> {
         self.string(2)?.try_into().map_err(|_| WireError::Malformed)
     }
 
-    fn text(&mut self) -> Result<String, WireError> {
+    pub(crate) fn text(&mut self) -> Result<String, WireError> {
         let b = self.string(3)?;
         core::str::from_utf8(b)
             .map(|s| s.to_string())
             .map_err(|_| WireError::Malformed)
     }
 
-    fn array(&mut self) -> Result<u64, WireError> {
+    pub(crate) fn array(&mut self) -> Result<u64, WireError> {
         let (major, len) = self.head()?;
         if major != 4 {
             return Err(WireError::UnexpectedType);
@@ -591,7 +595,7 @@ impl<'a> Cur<'a> {
     }
 
     /// `null`, consumed, or `false` with nothing consumed.
-    fn null(&mut self) -> Result<bool, WireError> {
+    pub(crate) fn null(&mut self) -> Result<bool, WireError> {
         if self.peek()? == CBOR_NULL {
             self.p += 1;
             Ok(true)
@@ -600,7 +604,7 @@ impl<'a> Cur<'a> {
         }
     }
 
-    fn event(&mut self) -> Result<KeyEvent, WireError> {
+    pub(crate) fn event(&mut self) -> Result<KeyEvent, WireError> {
         if self.array()? != 6 {
             return Err(WireError::Malformed);
         }
@@ -618,7 +622,7 @@ impl<'a> Cur<'a> {
         })
     }
 
-    fn done(&self) -> Result<(), WireError> {
+    pub(crate) fn done(&self) -> Result<(), WireError> {
         if self.p == self.d.len() {
             Ok(())
         } else {
