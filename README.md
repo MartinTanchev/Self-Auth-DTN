@@ -249,7 +249,7 @@ during the window piles up at the source and has to drain through later
 passes. Every ADU pays the compact overhead of the chosen suite under every
 policy. (`contactplan` measures the window on a synthetic, periodic plan.)
 
-Six policies: **blind** (insecure floor), **bulletin-only** (an oracle that
+Six policies (plus *wait bound*, below): **blind** (insecure floor), **bulletin-only** (an oracle that
 never wastes a send), **self-auth, any hop** (the sender hands data to any
 foreign next hop), **self-auth, agreed hop** (only once the sender's own
 trust store knows of the agreement), **self-auth, prefer agreed** (an
@@ -283,6 +283,18 @@ What it shows:
   configurations, by up to 2.5 hours; on the lunar orange-late case it
   matches bulletin-only. Against the oracle, prefer agreed's mean regret is
   2.7 hours on Mars federation (bulletin-only: 2.9 days).
+- **Waiting out a failed contact costs little here.** *Wait bound* is
+  prefer (plan) that stops waiting for a planned agreed contact that fails
+  to start once `ContactPlan::wait_bound` says the best plan route avoiding
+  it would deliver sooner. Across the sweep, with and without `--drop 0.4`
+  (40% of the actual cross-collective contacts removed, still planned), it
+  is never more than 2 minutes ahead of prefer (plan) and up to 0.4 hours
+  behind. Planned contacts
+  are short (median 24 minutes), so a failed one costs little beyond its own
+  window; what failures cost is the patience spent before them, which a
+  source cannot avoid without knowing which contact will fail. `--drop`
+  shows that cost: at 40%, routing on the plan is 2.1 hours behind routing
+  on the actual contacts (prefer agreed) on average, 26 hours at worst.
 - **The largest gap to the bound is Mars with a late blue provider** (5.1 d
   against 3.2 d, mean regret 47 hours). The oracle ignores contention,
   and the Mars links carry tens of gigabytes of backlog, so how much of the

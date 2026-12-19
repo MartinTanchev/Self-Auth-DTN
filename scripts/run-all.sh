@@ -102,6 +102,7 @@ run 35-ref-peer-day-5      $R --peer-day 5
 run 36-ref-peer-day-20     $R --peer-day 20
 run 37-ref-sample-10min    $R --sample-min 10
 run 38-ref-export-ion      $R --export-ion "$out/ion"
+run 39-ref-drop-40         $R --drop 0.4
 
 # --- summary -----------------------------------------------------------------
 {

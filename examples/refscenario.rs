@@ -71,7 +71,12 @@
 //! actually happen, which no source knows in advance. "Prefer (plan)" makes
 //! the same decision over the planned contact plan while the actual contacts
 //! carry the data: a planned agreed contact that never comes is discovered
-//! only when it fails to start. An oracle (every first hop that actually
+//! only when it fails to start. "Wait bound" is prefer (plan) with a
+//! deadline on that discovery: when a planned agreed contact fails to start,
+//! the source waits only until `ContactPlan::wait_bound` (the best plan
+//! route that avoids the missing contact would deliver by then) and then
+//! takes any hop, instead of waiting out the whole planned window. `--drop`
+//! removes actual contacts to exercise it. An oracle (every first hop that actually
 //! happened, true authorization times, no contention, computed with the
 //! library's `routing::Contact`) bounds every policy; each policy's regret
 //! against it is reported for the in-window blocks.
@@ -91,7 +96,8 @@
 //!            --peer-day D (10)  --contacts actual|planned (actual)
 //!            --sample-min M (60)  --late orange|blue (orange)  --dir PATH
 //!            --suite 87|65 (87)  --load X (1.0)  --patience H (24)  --sweep
-//!            --export-ion DIR
+//!            --drop F (0: fraction of actual cross-collective contacts that
+//!            never come; the plan still lists them)  --export-ion DIR
 
 use self_auth_dtn::prelude::*;
 use self_auth_dtn::routing::{Contact as PlanContact, ContactPlan};
@@ -704,6 +710,148 @@ fn apply_pending(rx: &mut Receiver<Kem>, pending: &mut Vec<usize>, bulletins: &[
 }
 
 // ---------------------------------------------------------------------------
+// Plan + wait bound
+// ---------------------------------------------------------------------------
+
+/// The intervals during which source `s` holds back from non-agreed hops
+/// under the plan + wait-bound policy. For every planned contact of `s`, its
+/// agreed part (from when `s` knows of the agreement) starts at `a`; `s`
+/// holds back from `a - patience` until the planned window ends, as prefer
+/// (plan) does. The difference is a contact that fails to show (no actual
+/// contact to the same hop overlaps its agreed part): `s` then waits only
+/// until `ContactPlan::wait_bound`, when the best plan route avoiding it
+/// would deliver, and takes any hop after that.
+fn wait_intervals(
+    sc: &Scenario,
+    s: usize,
+    known_time: &dyn Fn(usize, usize) -> f64,
+    patience: f64,
+    block_bytes: f64,
+) -> Vec<(f64, f64)> {
+    // The plan as the sender sees it: every planned first hop of `s`, then a
+    // free contact from every hop to a virtual "accepted" node. A hop
+    // releases (accepts) a bundle once the agreement covers it, which the
+    // sender estimates by when it learns of the agreement itself.
+    const ACCEPTED: u64 = u64::MAX - 1;
+    let mine: Vec<&Contact> = sc.planned.iter().filter(|c| c.from == s).collect();
+    let mut plan: Vec<PlanContact> = mine
+        .iter()
+        .map(|c| PlanContact {
+            from: s as u64,
+            to: c.to as u64,
+            start: c.start.floor() as u64,
+            end: c.end.floor() as u64,
+            rate: ((c.rate / 8.0) as u64).max(1),
+            owlt: c.delay.ceil() as u64,
+            confidence: 1.0,
+        })
+        .collect();
+    let mut hops: Vec<usize> = mine.iter().map(|c| c.to).collect();
+    hops.sort_unstable();
+    hops.dedup();
+    for &h in &hops {
+        plan.push(PlanContact {
+            from: h as u64,
+            to: ACCEPTED,
+            start: 0,
+            end: u64::MAX / 4,
+            rate: u64::MAX / 4,
+            owlt: 0,
+            confidence: 1.0,
+        });
+    }
+    let plan = ContactPlan::new(plan);
+    let release = |node: u64, t: u64| -> u64 {
+        if node == ACCEPTED || node == s as u64 {
+            return t;
+        }
+        let k = known_time(s, node as usize);
+        if k.is_finite() {
+            t.max(k.ceil() as u64)
+        } else {
+            u64::MAX / 8
+        }
+    };
+    let bytes = block_bytes.ceil() as u64;
+    mine.iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            let a = c.start.max(known_time(s, c.to));
+            if !(a.is_finite() && a < c.end) {
+                return None; // not an agreed contact: nothing to wait for
+            }
+            let shows = sc
+                .contacts
+                .iter()
+                .any(|x| x.from == s && x.to == c.to && x.start < c.end && x.end > a);
+            let until = if shows {
+                c.end
+            } else {
+                // Failed to start: wait until the best plan route that
+                // avoids it would deliver, never past its planned end.
+                plan.wait_bound(s as u64, ACCEPTED, a as u64, bytes, i, |_| true, release)
+                    .map(|t| t as f64)
+                    .unwrap_or(c.end)
+                    .min(c.end)
+                    .max(a)
+            };
+            Some((a - patience, until))
+        })
+        .collect()
+}
+
+/// Remove a fraction `frac` of the actual cross-collective contacts, chosen
+/// by a hash of each contact (same choice on every run). The plan keeps
+/// them: these are planned contacts that never come.
+fn drop_contacts(mut sc: Scenario, frac: f64) -> Scenario {
+    if frac <= 0.0 {
+        return sc;
+    }
+    let before = sc.contacts.len();
+    let nodes = &sc.nodes;
+    sc.contacts.retain(|c| {
+        if nodes[c.from].org == nodes[c.to].org {
+            return true;
+        }
+        let mut x = (c.from as u64) << 40 ^ (c.to as u64) << 20 ^ c.start.to_bits();
+        // splitmix64 finaliser
+        x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^= x >> 31;
+        (x >> 11) as f64 / (1u64 << 53) as f64 >= frac
+    });
+    let dropped = before - sc.contacts.len();
+    sc.notes.push(format!(
+        "--drop {}: {} actual cross-collective contacts removed (still in the plan)",
+        frac, dropped
+    ));
+    sc
+}
+
+/// `[t0, t1)` minus a list of intervals, as sorted disjoint pieces.
+fn subtract(t0: f64, t1: f64, cut: &[(f64, f64)]) -> Vec<(f64, f64)> {
+    let mut pieces = vec![(t0, t1)];
+    for &(a, b) in cut {
+        let mut next = Vec::with_capacity(pieces.len() + 1);
+        for (x, y) in pieces {
+            if b <= x || a >= y {
+                next.push((x, y));
+                continue;
+            }
+            if x < a {
+                next.push((x, a));
+            }
+            if b < y {
+                next.push((b, y));
+            }
+        }
+        pieces = next;
+    }
+    pieces.retain(|(x, y)| x < y);
+    pieces
+}
+
+// ---------------------------------------------------------------------------
 // Scoring
 // ---------------------------------------------------------------------------
 
@@ -715,15 +863,17 @@ enum Policy {
     SelfAuthAgreed,
     SelfAuthPrefer,
     SelfAuthPlan,
+    SelfAuthWait,
 }
 
-const POLICIES: [Policy; 6] = [
+const POLICIES: [Policy; 7] = [
     Policy::Blind,
     Policy::BulletinOnly,
     Policy::SelfAuthAny,
     Policy::SelfAuthAgreed,
     Policy::SelfAuthPrefer,
     Policy::SelfAuthPlan,
+    Policy::SelfAuthWait,
 ];
 
 impl Policy {
@@ -735,6 +885,7 @@ impl Policy {
             Policy::SelfAuthAgreed => "self-auth, agreed hop",
             Policy::SelfAuthPrefer => "self-auth, prefer agreed",
             Policy::SelfAuthPlan => "self-auth, prefer (plan)",
+            Policy::SelfAuthWait => "self-auth, wait bound",
         }
     }
     fn short(self) -> &'static str {
@@ -745,6 +896,7 @@ impl Policy {
             Policy::SelfAuthAgreed => "sa-agreed",
             Policy::SelfAuthPrefer => "sa-prefer",
             Policy::SelfAuthPlan => "sa-plan",
+            Policy::SelfAuthWait => "sa-wait",
         }
     }
     fn holds(self) -> bool {
@@ -754,6 +906,7 @@ impl Policy {
                 | Policy::SelfAuthAgreed
                 | Policy::SelfAuthPrefer
                 | Policy::SelfAuthPlan
+                | Policy::SelfAuthWait
         )
     }
 }
@@ -1021,6 +1174,9 @@ struct Opts {
     /// `prefer agreed`: how long (hours) a source waits for an agreed hop
     /// before using another.
     patience: f64,
+    /// Fraction of actual cross-collective contacts removed (`--drop`), to
+    /// test policies against planned contacts that never come.
+    drop: f64,
     /// Sweep mode: print nothing, return the summary.
     quiet: bool,
 }
@@ -1364,6 +1520,11 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
     say!(o);
 
     // ---- serve each source under each policy ---------------------------------
+    // Largest block per source: the size the wait bound plans for.
+    let mut typical_block = vec![0.0f64; n];
+    for jb in &jobs {
+        typical_block[jb.src] = typical_block[jb.src].max(jb.bytes);
+    }
     let mut fate: HashMap<Policy, Vec<Fate>> = HashMap::new();
     let mut hop: HashMap<Policy, Vec<Option<(usize, f64)>>> = HashMap::new();
     let mut peak_src: BTreeMap<(usize, usize), f64> = BTreeMap::new(); // (source, policy idx)
@@ -1401,6 +1562,17 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
                 .collect();
             let agreed_soon_plan =
                 |t: f64| agreed_plan.iter().any(|&(a, e)| a <= t + patience && e > t);
+            // Plan + wait bound: the sender waits for each planned agreed
+            // contact from `patience` before it until it starts. If it does
+            // not start, the sender keeps waiting only until the library's
+            // wait bound (the best plan route that avoids it would deliver by
+            // then; at most the end of its window) and then takes any hop.
+            // Non-agreed time is usable outside these waiting intervals.
+            let blocked: Vec<(f64, f64)> = if p == Policy::SelfAuthWait {
+                wait_intervals(sc, s, &known_time, patience, typical_block[s])
+            } else {
+                Vec::new()
+            };
             let seg = |c: &Contact, t0: f64, t1: f64| Seg {
                 t0,
                 t1,
@@ -1433,6 +1605,12 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
                             v.push(seg(c, known, c.end));
                             if c.start < known && !agreed_soon_plan(c.start) {
                                 v.push(seg(c, c.start, known.min(c.end)));
+                            }
+                        }
+                        Policy::SelfAuthWait => {
+                            v.push(seg(c, known, c.end));
+                            for (a, b) in subtract(c.start, known.min(c.end), &blocked) {
+                                v.push(seg(c, a, b));
                             }
                         }
                     }
@@ -1741,6 +1919,7 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
         Policy::SelfAuthAgreed,
         Policy::SelfAuthPrefer,
         Policy::SelfAuthPlan,
+        Policy::SelfAuthWait,
     ] {
         let (mut earlier, mut same, mut later) = (Vec::new(), 0usize, Vec::new());
         let (mut only_sa, mut only_bo) = (0usize, 0usize);
@@ -1883,7 +2062,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: refscenario [lunar|mars|all] [--case federation|cross-support|all] [--peer-day D] \
          [--contacts actual|planned] [--sample-min M] [--late orange|blue] [--dir PATH] \
-         [--suite 87|65] [--load X] [--patience H] [--sweep] [--export-ion DIR]"
+         [--suite 87|65] [--load X] [--patience H] [--drop F] [--sweep] [--export-ion DIR]"
     );
     std::process::exit(2)
 }
@@ -1900,6 +2079,7 @@ fn main() {
         suite_name: "ML-DSA-87",
         load: 1.0,
         patience: 24.0,
+        drop: 0.0,
         quiet: false,
     };
     let mut sweep = false;
@@ -1954,6 +2134,13 @@ fn main() {
                 opts.patience = num(i);
                 i += 1;
             }
+            "--drop" => {
+                opts.drop = num(i);
+                if !(0.0..=1.0).contains(&opts.drop) {
+                    usage();
+                }
+                i += 1;
+            }
             "--sweep" => sweep = true,
             "--export-ion" => {
                 export = Some(PathBuf::from(val(i)));
@@ -2001,7 +2188,7 @@ fn main() {
     println!("\"DTN Reference Scenarios\" by CCSDS, CC BY 4.0 (scenarios/ccsds/README.md)\n");
     for spec in specs {
         let sc = match load(&dir, spec, contacts_file) {
-            Ok(sc) => sc,
+            Ok(sc) => drop_contacts(sc, opts.drop),
             Err(e) => {
                 eprintln!("{}: {}", spec.key, e);
                 std::process::exit(1)
@@ -2023,7 +2210,7 @@ fn run_sweep(dir: &Path, specs: &[&Spec], cases: &[Case], contacts_file: &str, b
     );
     for spec in specs {
         let sc = match load(dir, spec, contacts_file) {
-            Ok(sc) => sc,
+            Ok(sc) => drop_contacts(sc, base.drop),
             Err(e) => {
                 eprintln!("{}: {}", spec.key, e);
                 std::process::exit(1)
@@ -2048,6 +2235,7 @@ fn run_sweep(dir: &Path, specs: &[&Spec], cases: &[Case], contacts_file: &str, b
                                 suite_name,
                                 load,
                                 patience: base.patience,
+                                drop: base.drop,
                                 quiet: true,
                             };
                             for s in run(spec, &sc, case, &o) {
