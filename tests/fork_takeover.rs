@@ -41,6 +41,11 @@ fn bundle_with_log(
     };
     let mut b = Bundle {
         source_id: holder.node_id(),
+        created: Creation {
+            time: 0,
+            seq: holder.take_seq(),
+        },
+        lifetime: DEFAULT_LIFETIME,
         name: SourceName::SelfCertifying,
         log_ref,
         material: Some(SelfAuthBlock {
@@ -151,18 +156,27 @@ fn stolen_operational_key_is_cut_off_by_the_next_rotation() {
     let thief_compact = q.send_compact(b"thief-compact");
     assert!(rx.accept::<Sig>(&thief).is_ok());
     assert!(rx.accept::<Sig>(&thief_compact).is_ok());
+    // More of the thief's bundles, still under the old log, that reach the
+    // receiver only after the rotation does.
+    let thief_late = q.send(b"thief-late");
+    let thief_late_compact = q.send_compact(b"thief-late-compact");
 
     q.identity.rotate(&[143u8; 32], &[43u8; 32]);
     assert!(rx.accept::<Sig>(&q.send(b"honest")).is_ok());
     assert_eq!(rx.watermark(&q.id()), Some(2));
     assert_eq!(
-        rx.accept::<Sig>(&thief).unwrap_err(),
+        rx.accept::<Sig>(&thief_late).unwrap_err(),
         VerifyError::StaleKeyLog
     );
     // The compact form names the old log too, and is refused the same way.
     assert_eq!(
-        rx.accept::<Sig>(&thief_compact).unwrap_err(),
+        rx.accept::<Sig>(&thief_late_compact).unwrap_err(),
         VerifyError::StaleKeyLog
+    );
+    // Copies of what was accepted before are refused as duplicates.
+    assert_eq!(
+        rx.accept::<Sig>(&thief).unwrap_err(),
+        VerifyError::Duplicate
     );
 }
 

@@ -4,13 +4,15 @@
 //! hashed encoding in `codec`, so the wire form can evolve without moving
 //! identifiers.
 //!
-//! Wire version 3 (crate 0.10): SHA-384 digests (48 bytes), hash-committed
-//! operational keys with the current key carried in full, LM-OTS
-//! establishment keys, an optional (compact) self-auth block, no BCB nonce,
-//! CBOR text strings for names. Earlier versions are refused.
+//! Wire version 4 (crate 0.11) adds the creation time, sequence number and
+//! lifetime to carried bundles. Version 3 (crate 0.10) introduced SHA-384
+//! digests (48 bytes), hash-committed operational keys with the current key
+//! carried in full, LM-OTS establishment keys, an optional (compact)
+//! self-auth block, no BCB nonce, and CBOR text strings for names. Earlier
+//! versions are refused.
 //!
 //! ```text
-//! self_auth = [ 3, alg_suite,
+//! self_auth = [ 4, alg_suite,
 //!               [ first_public_key, next_commitment, metadata ],
 //!               inception_sig,
 //!               current_public_key,       (empty at zero rotations:
@@ -29,9 +31,10 @@
 //! lost is hop-by-hop checking by forwarders, which never parse payloads.
 //!
 //! ```text
-//! bundle   = [ 1, 3, alg_suite, source_id, name_tag, ipn, log_len, log_head,
+//! bundle   = [ 1, 4, alg_suite, source_id, created_time, created_seq,
+//!              lifetime, name_tag, ipn, log_len, log_head,
 //!              self_auth / null, payload_tag, payload, bib_signature ]
-//! bulletin = [ 2, 3, issuer, seq, expires_at, body, signature ]
+//! bulletin = [ 2, 4, issuer, seq, expires_at, body, signature ]
 //! body     = [ 1, node_id, has_ipn, ipn, kem_public_key, kem_epoch ]
 //!          | [ 2, peer_name, peer_root_key ]
 //!          | [ 3, node_id, reason, effective_at ]
@@ -51,10 +54,10 @@ use crate::hash::{Digest, DIGEST_LEN};
 use crate::identity::InceptionRecord;
 use crate::keylog::{KeyEvent, LogRef, SelfAuthBlock};
 use crate::naming::SourceName;
-use crate::verify::{Bcb, Bib, Bundle, Payload};
+use crate::verify::{Bcb, Bib, Bundle, Creation, Payload};
 
 /// Wire-format version this module reads and writes.
-pub const WIRE_VERSION: u64 = 3;
+pub const WIRE_VERSION: u64 = 4;
 
 /// Carriage tag: a whole secured bundle ([`encode_bundle`]).
 pub const ADU_BUNDLE: u64 = 1;
@@ -170,11 +173,14 @@ pub fn encode_bcb(bcb: &Bcb) -> Vec<u8> {
 /// Encode a whole secured bundle for carriage as a bundle payload.
 pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
     let mut buf = Vec::new();
-    put_array(&mut buf, 12);
+    put_array(&mut buf, 15);
     put_uint(&mut buf, ADU_BUNDLE);
     put_uint(&mut buf, WIRE_VERSION);
     put_uint(&mut buf, alg_suite);
     put_bstr(&mut buf, &bundle.source_id);
+    put_uint(&mut buf, bundle.created.time);
+    put_uint(&mut buf, bundle.created.seq);
+    put_uint(&mut buf, bundle.lifetime);
     match bundle.name {
         SourceName::SelfCertifying => {
             put_uint(&mut buf, 0);
@@ -341,8 +347,15 @@ pub fn bundle_overhead(
     } else {
         Payload::Plain(z(payload_len))
     };
+    // Creation fields as a clocked source sends them: a 2030 timestamp, a
+    // sequence number in the thousands, the default lifetime.
     let bundle = Bundle {
         source_id: d,
+        created: Creation {
+            time: 1_900_000_000,
+            seq: 4_096,
+        },
+        lifetime: crate::verify::DEFAULT_LIFETIME,
         name: SourceName::SelfCertifying,
         log_ref: LogRef {
             len: rotations as u32,
@@ -607,7 +620,7 @@ pub fn adu_kind(bytes: &[u8]) -> Option<u64> {
 /// BIB check also binds the suite.
 pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
     let mut c = Cur { d: bytes, p: 0 };
-    if c.array()? != 12 || c.uint()? != ADU_BUNDLE {
+    if c.array()? != 15 || c.uint()? != ADU_BUNDLE {
         return Err(WireError::Malformed);
     }
     if c.uint()? != WIRE_VERSION {
@@ -615,6 +628,11 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
     }
     let alg_suite = c.uint()?;
     let source_id = c.digest()?;
+    let created = Creation {
+        time: c.uint()?,
+        seq: c.uint()?,
+    };
+    let lifetime = c.uint()?;
     let name = match (c.uint()?, c.uint()?) {
         (0, 0) => SourceName::SelfCertifying,
         (1, n) => SourceName::Ipn(n),
@@ -648,6 +666,8 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
         alg_suite,
         Bundle {
             source_id,
+            created,
+            lifetime,
             name,
             log_ref,
             material,
@@ -812,7 +832,9 @@ mod tests {
     fn compact_is_much_smaller_than_full() {
         let full = bundle_overhead(&PQ_SIZES, 0, true, 16, 1024, false);
         let compact = bundle_overhead(&PQ_SIZES, 0, false, 16, 1024, false);
-        assert!(compact < PQ_SIZES.op_sig + 128, "compact {compact}");
+        // Compact: the BIB signature plus framing, the log reference and the
+        // bundle identity (creation time, sequence number, lifetime).
+        assert!(compact < PQ_SIZES.op_sig + 160, "compact {compact}");
         // Full adds the inception key and signature (the current key is the
         // inception key at zero rotations, carried once).
         assert!(full > compact + PQ_SIZES.op_pk + PQ_SIZES.op_sig);

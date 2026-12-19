@@ -103,11 +103,36 @@ pub struct Bib {
     pub signature: Vec<u8>,
 }
 
+/// Default bundle lifetime, seconds: 30 days.
+pub const DEFAULT_LIFETIME: u64 = 30 * 86_400;
+
+/// When and in what order the source created a bundle, as in the BP7 primary
+/// block: creation time (seconds on the deployment clock, 0 when the source
+/// has no clock) and a sequence number unique for that time.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Creation {
+    pub time: u64,
+    pub seq: u64,
+}
+
+/// A bundle's identity, as BP7 defines it: source, creation time, sequence
+/// number. Two bundles with the same identity are the same bundle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BundleId {
+    pub source: NodeId,
+    pub time: u64,
+    pub seq: u64,
+}
+
 /// A bundle, reduced to the parts this prototype reasons about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bundle {
     /// The self-certifying identifier of the source.
     pub source_id: NodeId,
+    /// Creation time and sequence number (covered by the BIB).
+    pub created: Creation,
+    /// Seconds after creation the bundle stays valid (covered by the BIB).
+    pub lifetime: u64,
     /// How the source was named on the wire. See [`crate::naming`].
     pub name: SourceName,
     /// The key log that signed this bundle.
@@ -120,13 +145,18 @@ pub struct Bundle {
 
 impl Bundle {
     /// The digest the BIB signs: the algorithm suite, the source identifier,
-    /// the key log, the claimed name, and a digest of the payload as it
-    /// appears on the wire. The suite is bound so a bundle made under one
-    /// suite never verifies under another.
+    /// the creation time, sequence number and lifetime, the key log, the
+    /// claimed name, and a digest of the payload as it appears on the wire.
+    /// The suite is bound so a bundle made under one suite never verifies
+    /// under another; the creation fields so a relay cannot re-date a bundle
+    /// or replay it under a fresh identity.
     pub fn protected_bytes(&self, suite: u64) -> Vec<u8> {
         let mut buf = Vec::new();
         buf.extend_from_slice(&suite.to_be_bytes());
         buf.extend_from_slice(&self.source_id);
+        buf.extend_from_slice(&self.created.time.to_be_bytes());
+        buf.extend_from_slice(&self.created.seq.to_be_bytes());
+        buf.extend_from_slice(&self.lifetime.to_be_bytes());
         buf.extend_from_slice(&self.log_ref.len.to_be_bytes());
         buf.extend_from_slice(&self.log_ref.head);
         match &self.name {
@@ -149,6 +179,24 @@ impl Bundle {
             }
         }
         h(&buf).to_vec()
+    }
+
+    /// The bundle's BP7 identity.
+    pub fn id(&self) -> BundleId {
+        BundleId {
+            source: self.source_id,
+            time: self.created.time,
+            seq: self.created.seq,
+        }
+    }
+
+    /// Whether the bundle's lifetime has ended at `now`. A bundle from a
+    /// source without a clock (creation time 0) or with no lifetime never
+    /// expires by this test; the receiver bounds how long it remembers it.
+    pub fn is_expired_at(&self, now: u64) -> bool {
+        self.created.time != 0
+            && self.lifetime != 0
+            && self.created.time.saturating_add(self.lifetime) < now
     }
 
     /// Whether this bundle omits the identity material.
@@ -288,6 +336,8 @@ pub struct Sender<'a, S: SignatureScheme> {
     id: &'a Identity<S>,
     name: SourceName,
     schedule: MaterialSchedule,
+    time: u64,
+    lifetime: u64,
 }
 
 impl<'a, S: SignatureScheme> Sender<'a, S> {
@@ -303,7 +353,25 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
     /// A sender that continues an earlier sender's schedule (for example
     /// after a rotation, which needed the identity mutably).
     pub fn resume(id: &'a Identity<S>, name: SourceName, schedule: MaterialSchedule) -> Self {
-        Sender { id, name, schedule }
+        Sender {
+            id,
+            name,
+            schedule,
+            time: 0,
+            lifetime: DEFAULT_LIFETIME,
+        }
+    }
+
+    /// Stamp the next bundles with creation time `now` (seconds on the
+    /// deployment clock). Without it bundles are created at time 0, as BP7
+    /// prescribes for a source with no clock.
+    pub fn set_time(&mut self, now: u64) {
+        self.time = now;
+    }
+
+    /// Lifetime of the next bundles, seconds ([`DEFAULT_LIFETIME`] unless set).
+    pub fn set_lifetime(&mut self, seconds: u64) {
+        self.lifetime = seconds;
     }
 
     /// The schedule so far, to [`Sender::resume`] later.
@@ -318,6 +386,11 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
     fn finish(&self, payload: Payload, material: bool) -> Bundle {
         let mut bundle = Bundle {
             source_id: self.id.node_id(),
+            created: Creation {
+                time: self.time,
+                seq: self.id.take_seq(),
+            },
+            lifetime: self.lifetime,
             name: self.name.clone(),
             log_ref: self.id.log_ref(),
             material: material.then(|| self.id.material()),
@@ -454,6 +527,11 @@ pub struct ReceiverLimits {
     pub max_held_bytes: usize,
     /// Bytes of compact bundles waiting for their key log (oldest dropped).
     pub max_pending_bytes: usize,
+    /// Bundle identities remembered for deduplication (oldest forgotten).
+    pub max_seen: usize,
+    /// Longest a bundle identity is remembered, seconds, whatever lifetime
+    /// the bundle claims.
+    pub max_lifetime: u64,
 }
 
 impl Default for ReceiverLimits {
@@ -465,6 +543,8 @@ impl Default for ReceiverLimits {
             max_held_bytes_per_source: 8 << 20,
             max_held_bytes: 64 << 20,
             max_pending_bytes: 4 << 20,
+            max_seen: 65_536,
+            max_lifetime: DEFAULT_LIFETIME,
         }
     }
 }
@@ -541,6 +621,8 @@ pub struct Receiver<K: KemScheme> {
     pending_bytes: usize,
     /// Forks seen per identifier: evidence where the full log was held.
     forks: BTreeMap<NodeId, Option<Box<DuplicityEvidence>>>,
+    /// Identities of bundles already accepted.
+    seen: SeenCache,
     tick: u64,
 }
 
@@ -566,6 +648,7 @@ impl<K: KemScheme> Receiver<K> {
             pending: VecDeque::new(),
             pending_bytes: 0,
             forks: BTreeMap::new(),
+            seen: SeenCache::new(limits.max_seen),
             tick: 0,
         }
     }
@@ -702,6 +785,17 @@ impl<K: KemScheme> Receiver<K> {
         now: Option<u64>,
     ) -> Result<Verdict, VerifyError> {
         let node_id = bundle.source_id;
+        // Cheapest checks first: lifetime and duplicates cost no signature.
+        let id = bundle.id();
+        if let Some(t) = now {
+            if bundle.is_expired_at(t) {
+                return Err(VerifyError::Expired);
+            }
+            self.seen.expire(t);
+        }
+        if self.seen.contains(&id, now) {
+            return Err(VerifyError::Duplicate);
+        }
         let protected = bundle.protected_bytes(S::SUITE);
 
         match &bundle.material {
@@ -792,7 +886,22 @@ impl<K: KemScheme> Receiver<K> {
             }
         }
 
-        // Bound. Decrypt for the caller; hold (sealed) if not authorized.
+        // Bound: remember it, so a copy is refused before signature work.
+        let keep = match bundle.lifetime {
+            0 => self.limits.max_lifetime,
+            l => l.min(self.limits.max_lifetime),
+        };
+        let expires = now.map(|t| {
+            let base = if bundle.created.time != 0 {
+                bundle.created.time.min(t)
+            } else {
+                t
+            };
+            base.saturating_add(keep)
+        });
+        self.seen.insert(id, expires);
+
+        // Decrypt for the caller; hold (sealed) if not authorized.
         let payload = self.open_payload(&node_id, &bundle.payload);
         let authorization = self
             .trust
@@ -958,6 +1067,11 @@ impl<K: KemScheme> Receiver<K> {
             }
         }
         out
+    }
+
+    /// Bundle identities remembered for deduplication.
+    pub fn seen(&self) -> &SeenCache {
+        &self.seen
     }
 
     /// Compact bundles waiting for their key log.
@@ -1186,4 +1300,97 @@ impl<K: KemScheme> Drop for Receiver<K> {
 /// Digest helper for callers that key state by bundle (deduplication).
 pub fn bundle_digest(bundle: &Bundle, suite: u64) -> Digest {
     h_parts(&[&bundle.protected_bytes(suite), &bundle.bib.signature])
+}
+
+/// Identities of bundles already accepted, bounded by count and forgotten
+/// when their lifetime ends. A hit means "this bundle was already handled":
+/// drop it before any signature work. Safe to consult before verifying,
+/// because a hit never leads to acceptance, only to a drop; entries are only
+/// inserted after a bundle verified.
+///
+/// The receiver keeps one. A relay that only verifies and forwards keeps its
+/// own next to [`verify_binding`].
+#[derive(Clone, Debug)]
+pub struct SeenCache {
+    max: usize,
+    entries: BTreeMap<BundleId, (u64, Option<u64>)>,
+    /// Insertion order, for eviction by count.
+    order: BTreeMap<u64, BundleId>,
+    /// Expiry order (expiry, insertion), for expiry by time.
+    by_expiry: BTreeMap<(u64, u64), BundleId>,
+    tick: u64,
+}
+
+impl SeenCache {
+    /// Remember at most `max` identities (0 disables the cache).
+    pub fn new(max: usize) -> Self {
+        SeenCache {
+            max,
+            entries: BTreeMap::new(),
+            order: BTreeMap::new(),
+            by_expiry: BTreeMap::new(),
+            tick: 0,
+        }
+    }
+
+    /// Whether `id` was accepted and has not expired by `now`.
+    pub fn contains(&self, id: &BundleId, now: Option<u64>) -> bool {
+        match self.entries.get(id) {
+            Some((_, Some(exp))) => now.is_none_or(|t| t <= *exp),
+            Some((_, None)) => true,
+            None => false,
+        }
+    }
+
+    /// Remember `id` until `expires` (or until evicted by count, if `None`).
+    pub fn insert(&mut self, id: BundleId, expires: Option<u64>) {
+        if self.max == 0 {
+            return;
+        }
+        self.remove(&id);
+        self.tick += 1;
+        let t = self.tick;
+        self.entries.insert(id, (t, expires));
+        self.order.insert(t, id);
+        if let Some(e) = expires {
+            self.by_expiry.insert((e, t), id);
+        }
+        while self.entries.len() > self.max {
+            match self.order.values().next().copied() {
+                Some(old) => self.remove(&old),
+                None => break,
+            }
+        }
+    }
+
+    /// Forget every identity whose lifetime ended before `now`.
+    pub fn expire(&mut self, now: u64) -> usize {
+        let mut n = 0;
+        while let Some((&(e, _), &id)) = self.by_expiry.iter().next() {
+            if e >= now {
+                break;
+            }
+            self.remove(&id);
+            n += 1;
+        }
+        n
+    }
+
+    fn remove(&mut self, id: &BundleId) {
+        if let Some((t, exp)) = self.entries.remove(id) {
+            self.order.remove(&t);
+            if let Some(e) = exp {
+                self.by_expiry.remove(&(e, t));
+            }
+        }
+    }
+
+    /// Identities remembered.
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }

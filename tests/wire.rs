@@ -70,12 +70,12 @@ fn trailing_garbage_is_rejected() {
 fn unsupported_version_is_rejected() {
     let q = Node::new(1, SourceName::SelfCertifying);
     let mut encoded = encode_self_auth(material(&q.send(b"x")), SUITE_MOCK);
-    // The outer array head is one byte; the version uint follows it. Version 3
-    // encodes as the single byte 0x03. Earlier versions (1: the revealed key
-    // signed bundles; 2: SHA-256 and ML-DSA establishment keys) and an
-    // unknown version 4 are refused.
-    assert_eq!(encoded[1], 0x03);
-    for v in [0x01, 0x02, 0x04] {
+    // The outer array head is one byte; the version uint follows it. Version 4
+    // encodes as the single byte 0x04. Earlier versions (1: the revealed key
+    // signed bundles; 2: SHA-256 and ML-DSA establishment keys; 3: no
+    // creation time or sequence number) and an unknown version 5 are refused.
+    assert_eq!(encoded[1], 0x04);
+    for v in [0x01, 0x02, 0x03, 0x05] {
         encoded[1] = v;
         assert_eq!(
             decode_self_auth(&encoded),

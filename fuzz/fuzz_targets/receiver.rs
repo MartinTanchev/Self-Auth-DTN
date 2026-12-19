@@ -12,6 +12,8 @@ fuzz_target!(|data: &[u8]| {
         max_held_bytes_per_source: 4096,
         max_held_bytes: 16384,
         max_pending_bytes: 4096,
+        max_seen: 64,
+        ..ReceiverLimits::default()
     };
     let (_, dk) = MockKem::keygen(&[1u8; 32]);
     let mut rx = Receiver::<MockKem>::with_limits(TrustStore::new("lab", &[2u8; 32]), dk, limits);

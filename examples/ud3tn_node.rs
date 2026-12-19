@@ -172,6 +172,13 @@ fn now() -> u64 {
         .unwrap_or(0)
 }
 
+fn now_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+}
+
 fn short(id: &NodeId) -> String {
     node_id_hex(id)[..12].to_string()
 }
@@ -275,6 +282,12 @@ fn cmd_send(a: &Args) {
         _ => usage(),
     };
     let mut sender = Sender::with_policy(&id, SourceName::SelfCertifying, policy);
+    // Receivers drop a second bundle with the same (source, time, seq). This
+    // program keeps no sequence counter between runs, so it stamps the clock
+    // and starts the sequence at the clock's sub-second part: two runs in
+    // the same second still get different bundle IDs.
+    sender.set_time(now());
+    id.set_next_seq(now_nanos());
     let n = a.count.unwrap_or(1);
     for i in 0..n {
         let text = if n == 1 {

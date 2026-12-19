@@ -676,16 +676,32 @@ fn bundle_outliving_its_epoch_is_undecryptable() {
         ReceivedPayload::Decrypted(b"new-epoch".to_vec())
     );
 
-    // Epoch 0 closes; its key is erased. The old bundle is now unreadable,
-    // even to its own destination; the live epoch still decrypts.
+    // Two more bundles are still in flight when epoch 0 closes.
+    let late_e0 = sender_node
+        .sender()
+        .send_confidential::<Kem, _>(&trust_old, &dest.id(), b"old-late", &mut rng(7))
+        .unwrap();
+    let late_e100 = sender_node
+        .sender()
+        .send_confidential::<Kem, _>(&trust_new, &dest.id(), b"new-late", &mut rng(8))
+        .unwrap();
+
+    // Epoch 0 closes; its key is erased. A bundle sealed to it that arrives
+    // now is unreadable, even to its own destination; the live epoch still
+    // decrypts.
     assert_eq!(rx.erase_epochs_before(100), 1);
     assert_eq!(
-        rx.accept::<Sig>(&sealed_e0).unwrap().payload,
+        rx.accept::<Sig>(&late_e0).unwrap().payload,
         ReceivedPayload::Undecryptable
     );
     assert_eq!(
-        rx.accept::<Sig>(&sealed_e100).unwrap().payload,
-        ReceivedPayload::Decrypted(b"new-epoch".to_vec())
+        rx.accept::<Sig>(&late_e100).unwrap().payload,
+        ReceivedPayload::Decrypted(b"new-late".to_vec())
+    );
+    // Copies of the bundles already read are refused as duplicates.
+    assert_eq!(
+        rx.accept::<Sig>(&sealed_e0).unwrap_err(),
+        VerifyError::Duplicate
     );
 }
 

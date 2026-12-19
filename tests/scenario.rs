@@ -100,6 +100,7 @@ fn compact_bundles_verify_against_the_stored_log() {
     let mut spoof = other.send_compact(b"spoof");
     spoof.source_id = q.id();
     spoof.log_ref = q.identity.log_ref();
+    spoof.created.seq = 1_000; // an identity q has not used
     assert_eq!(
         rx.accept::<Sig>(&spoof).unwrap_err(),
         VerifyError::BibSignature
@@ -311,6 +312,7 @@ fn rotation_watermark_cuts_off_a_stolen_key() {
     // The thief captures the key and the current (pre-rotation) key log. A
     // bundle built from that material stands in for anything the thief signs.
     let thief_bundle = q.send(b"thief-was-here");
+    let thief_later = q.send(b"thief-again");
 
     // Before the rotation reaches this receiver, the thief's bundle verifies:
     // this is the window the design bounds, not one it eliminates.
@@ -324,7 +326,7 @@ fn rotation_watermark_cuts_off_a_stolen_key() {
 
     // From now on the thief is cut off here: the old log is stale.
     assert_eq!(
-        rx.accept::<Sig>(&thief_bundle).unwrap_err(),
+        rx.accept::<Sig>(&thief_later).unwrap_err(),
         VerifyError::StaleKeyLog
     );
 

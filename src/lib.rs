@@ -69,8 +69,9 @@ pub mod prelude {
     pub use crate::rng::{CryptoRngCore, SeededRng};
     pub use crate::trust::{Applied, MemberRecord, OwnershipConflict, TrustError, TrustStore};
     pub use crate::verify::{
-        verify_binding, Bcb, Bib, Bundle, MaterialPolicy, MaterialSchedule, Payload,
-        ReceivedPayload, Receiver, ReceiverLimits, SendError, Sender, Verdict,
+        verify_binding, Bcb, Bib, Bundle, BundleId, Creation, MaterialPolicy, MaterialSchedule,
+        Payload, ReceivedPayload, Receiver, ReceiverLimits, SeenCache, SendError, Sender, Verdict,
+        DEFAULT_LIFETIME,
     };
     pub use crate::wire::{
         adu_kind, bundle_overhead, decode_bcb, decode_bulletin, decode_bundle, decode_self_auth,

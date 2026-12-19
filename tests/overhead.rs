@@ -14,7 +14,10 @@ fn real_overhead(rotations: u8, material: bool, confidential: bool, payload: &[u
     for i in 0..rotations {
         id.rotate(&[10 + i; 32], &[100 + i; 32]);
     }
+    // A clocked source, as bundle_overhead assumes.
+    id.set_next_seq(4_096);
     let mut s = Sender::new(&id, SourceName::SelfCertifying);
+    s.set_time(1_900_000_000);
     let bundle = if confidential {
         let dest = Identity::<MlDsa87>::incept(&[3u8; 32], &[4u8; 32], b"").node_id();
         let (ek, _) = MlKem1024::keygen(&[5u8; 32]);

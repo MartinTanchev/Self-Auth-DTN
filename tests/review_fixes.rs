@@ -79,16 +79,16 @@ fn membership_lapses_at_its_expiry() {
     let b = auth.announce_member_until(&a.node_id(), None, &a_kem, 100);
     rx.apply_bulletin_at::<MockSig>(&b, 50).unwrap();
 
-    let bundle = Sender::new(&a, SourceName::SelfCertifying).send_plain(b"hi");
+    let mut s = Sender::new(&a, SourceName::SelfCertifying);
     assert!(rx
-        .accept_at::<MockSig>(&bundle, 90)
+        .accept_at::<MockSig>(&s.send_plain(b"hi"), 90)
         .unwrap()
         .is_authorized());
     assert!(rx
-        .accept_at::<MockSig>(&bundle, 100)
+        .accept_at::<MockSig>(&s.send_plain(b"hi"), 100)
         .unwrap()
         .is_authorized());
-    let late = rx.accept_at::<MockSig>(&bundle, 101).unwrap();
+    let late = rx.accept_at::<MockSig>(&s.send_plain(b"hi"), 101).unwrap();
     assert_eq!(
         late.authorization,
         Err(TrustError::MembershipExpired { expired_at: 100 })
@@ -99,7 +99,9 @@ fn membership_lapses_at_its_expiry() {
     );
     // No clock: an expiring membership cannot be shown current. Fail safe.
     assert_eq!(
-        rx.accept::<MockSig>(&bundle).unwrap().authorization,
+        rx.accept::<MockSig>(&s.send_plain(b"hi"))
+            .unwrap()
+            .authorization,
         Err(TrustError::MembershipExpired { expired_at: 100 })
     );
 
@@ -107,7 +109,7 @@ fn membership_lapses_at_its_expiry() {
     let renewed = auth.announce_member_until(&a.node_id(), None, &a_kem, 500);
     rx.apply_bulletin_at::<MockSig>(&renewed, 200).unwrap();
     assert!(rx
-        .accept_at::<MockSig>(&bundle, 300)
+        .accept_at::<MockSig>(&s.send_plain(b"hi"), 300)
         .unwrap()
         .is_authorized());
 
@@ -115,7 +117,7 @@ fn membership_lapses_at_its_expiry() {
     let forever = auth.announce_member(&a.node_id(), None, &a_kem);
     rx.apply_bulletin_at::<MockSig>(&forever, 400).unwrap();
     assert!(rx
-        .accept_at::<MockSig>(&bundle, 10_000)
+        .accept_at::<MockSig>(&s.send_plain(b"hi"), 10_000)
         .unwrap()
         .is_authorized());
 }

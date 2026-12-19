@@ -167,6 +167,12 @@ pub enum VerifyError {
     /// does not hold. The bundle is kept pending until full material for the
     /// source arrives (see `Receiver::retry_pending`).
     MaterialRequired,
+    /// A bundle with this identifier, creation time and sequence number was
+    /// already accepted. Refused before any signature work.
+    Duplicate,
+    /// The bundle's lifetime ended before it arrived (creation time plus
+    /// lifetime is earlier than the receiver's clock).
+    Expired,
 }
 
 /// The state a valid chain ends in.
@@ -360,6 +366,9 @@ pub struct Identity<S: SignatureScheme> {
     head: Digest,
     /// Commitments to every key this identity has used, to refuse reuse.
     used: Vec<Digest>,
+    /// The next bundle sequence number. In BP7 the sequence belongs to the
+    /// source node, not to one sender object, so it lives here.
+    next_seq: core::cell::Cell<u64>,
 }
 
 impl<S: SignatureScheme> Identity<S> {
@@ -400,6 +409,7 @@ impl<S: SignatureScheme> Identity<S> {
             rotations: Vec::new(),
             head: node_id,
             used: vec![c0, c1],
+            next_seq: core::cell::Cell::new(0),
         }
     }
 
@@ -433,6 +443,28 @@ impl<S: SignatureScheme> Identity<S> {
             len: self.rotations.len() as u32,
             head: self.head,
         }
+    }
+
+    /// Take the next bundle sequence number. Together with the creation
+    /// time and the identifier it is the bundle's identity (see
+    /// [`crate::verify::BundleId`]), so it must never repeat for a creation
+    /// time. A node without a clock creates every bundle at time 0 and relies
+    /// on this counter alone: persist it with [`Identity::next_seq`] and
+    /// restore it with [`Identity::set_next_seq`] across restarts.
+    pub fn take_seq(&self) -> u64 {
+        let s = self.next_seq.get();
+        self.next_seq.set(s.wrapping_add(1));
+        s
+    }
+
+    /// The sequence number the next bundle will get.
+    pub fn next_seq(&self) -> u64 {
+        self.next_seq.get()
+    }
+
+    /// Restore the sequence counter (after a restart).
+    pub fn set_next_seq(&self, n: u64) {
+        self.next_seq.set(n);
     }
 
     /// The identity material to attach to full bundles.
