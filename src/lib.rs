@@ -44,6 +44,7 @@ pub mod lmots;
 pub mod naming;
 pub mod persist;
 pub mod rng;
+pub mod routing;
 pub mod trust;
 #[cfg(feature = "ud3tn")]
 pub mod ud3tn;
@@ -69,6 +70,7 @@ pub mod prelude {
     pub use crate::naming::SourceName;
     pub use crate::persist::SnapshotError;
     pub use crate::rng::{CryptoRngCore, SeededRng};
+    pub use crate::routing::{Contact, ContactPlan, IonError, NodeNum, Route};
     pub use crate::trust::{Applied, MemberRecord, OwnershipConflict, TrustError, TrustStore};
     pub use crate::verify::{
         verify_binding, Bcb, Bib, Bundle, BundleId, Creation, LinkId, LinkRate, MaterialPolicy,
