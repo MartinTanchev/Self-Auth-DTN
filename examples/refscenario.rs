@@ -76,7 +76,16 @@
 //! the source waits only until `ContactPlan::wait_bound` (the best plan
 //! route that avoids the missing contact would deliver by then) and then
 //! takes any hop, instead of waiting out the whole planned window. `--drop`
-//! removes actual contacts to exercise it. An oracle (every first hop that actually
+//! removes actual contacts to exercise it.
+//!
+//! Two answers to "why not carry the membership with the bundle?":
+//! *certificate in bundle* is the design without self-certifying
+//! identifiers (the operator's signed membership rides along; a hop that
+//! cannot check it yet cannot accept the bundle, so the sender waits for
+//! the hop to hold the issuer's root), and *self-auth + staple* is
+//! prefer agreed with the membership stapled (src: Sender::set_staple).
+//! `--join-day` issues the sources' memberships late, the case stapling
+//! is for. An oracle (every first hop that actually
 //! happened, true authorization times, no contention, computed with the
 //! library's `routing::Contact`) bounds every policy; each policy's regret
 //! against it is reported for the in-window blocks.
@@ -96,6 +105,7 @@
 //!            --peer-day D (10)  --contacts actual|planned (actual)
 //!            --sample-min M (60)  --late orange|blue (orange)  --dir PATH
 //!            --suite 87|65|fn (87; fn = FN-DSA-1024)  --load X (1.0)  --patience H (24)  --sweep
+//!            --join-day J (0: day the scored sources' memberships are issued)
 //!            --drop F (0: fraction of actual cross-collective contacts that
 //!            never come; the plan still lists them)  --export-ion DIR
 
@@ -859,21 +869,25 @@ fn subtract(t0: f64, t1: f64, cut: &[(f64, f64)]) -> Vec<(f64, f64)> {
 enum Policy {
     Blind,
     BulletinOnly,
+    CertInBundle,
     SelfAuthAny,
     SelfAuthAgreed,
     SelfAuthPrefer,
     SelfAuthPlan,
     SelfAuthWait,
+    SelfAuthStaple,
 }
 
-const POLICIES: [Policy; 7] = [
+const POLICIES: [Policy; 9] = [
     Policy::Blind,
     Policy::BulletinOnly,
+    Policy::CertInBundle,
     Policy::SelfAuthAny,
     Policy::SelfAuthAgreed,
     Policy::SelfAuthPrefer,
     Policy::SelfAuthPlan,
     Policy::SelfAuthWait,
+    Policy::SelfAuthStaple,
 ];
 
 impl Policy {
@@ -881,22 +895,26 @@ impl Policy {
         match self {
             Policy::Blind => "blind",
             Policy::BulletinOnly => "bulletin-only",
+            Policy::CertInBundle => "certificate in bundle",
             Policy::SelfAuthAny => "self-auth, any hop",
             Policy::SelfAuthAgreed => "self-auth, agreed hop",
             Policy::SelfAuthPrefer => "self-auth, prefer agreed",
             Policy::SelfAuthPlan => "self-auth, prefer (plan)",
             Policy::SelfAuthWait => "self-auth, wait bound",
+            Policy::SelfAuthStaple => "self-auth + staple",
         }
     }
     fn short(self) -> &'static str {
         match self {
             Policy::Blind => "blind",
             Policy::BulletinOnly => "bull-only",
+            Policy::CertInBundle => "cert",
             Policy::SelfAuthAny => "sa-any",
             Policy::SelfAuthAgreed => "sa-agreed",
             Policy::SelfAuthPrefer => "sa-prefer",
             Policy::SelfAuthPlan => "sa-plan",
             Policy::SelfAuthWait => "sa-wait",
+            Policy::SelfAuthStaple => "sa-staple",
         }
     }
     fn holds(self) -> bool {
@@ -907,6 +925,7 @@ impl Policy {
                 | Policy::SelfAuthPrefer
                 | Policy::SelfAuthPlan
                 | Policy::SelfAuthWait
+                | Policy::SelfAuthStaple
         )
     }
 }
@@ -1064,6 +1083,86 @@ fn serve(
     }
 }
 
+/// Hindsight with contention: one source's blocks, in creation order, each
+/// placed on whichever actually-happening first-hop contact gives it the
+/// earliest acceptance (arrival, or later if the hop must wait to
+/// authorize), on the source's single radio, sharing its time with the
+/// blocks already placed. A feasible schedule that knows the future, so it
+/// is not a lower bound (a block-by-block greedy is not optimal), but it
+/// pays for contention where the oracle does not.
+fn hindsight(
+    jobs: &[Job],
+    order: &[usize],
+    contacts: &[&Contact],
+    accept_at: &dyn Fn(usize) -> f64,
+) -> Vec<(usize, Option<f64>)> {
+    // Busy radio intervals, sorted and merged.
+    let mut busy: Vec<(f64, f64)> = Vec::new();
+    let mut out = Vec::with_capacity(order.len());
+    // Fill `bytes` at `bps` into the free time of [from, to); return the
+    // finish time and the pieces used, or None if it does not fit.
+    let fill = |busy: &[(f64, f64)], from: f64, to: f64, bytes: f64, bps: f64| {
+        let mut need = bytes / bps;
+        let mut t = from;
+        let mut used = Vec::new();
+        let mut k = busy.partition_point(|&(_, e)| e <= t);
+        while need > 0.0 && t < to {
+            let gap_end = match busy.get(k) {
+                Some(&(b0, b1)) if b0 <= t => {
+                    t = b1;
+                    k += 1;
+                    continue;
+                }
+                Some(&(b0, _)) => b0.min(to),
+                None => to,
+            };
+            let take = (gap_end - t).min(need);
+            if take > 0.0 {
+                used.push((t, t + take));
+                need -= take;
+                t += take;
+            }
+            if need > 0.0 {
+                t = gap_end;
+            }
+        }
+        (need <= 1e-9).then_some((t, used))
+    };
+    for &j in order {
+        let jb = &jobs[j];
+        let mut best: Option<(f64, Vec<(f64, f64)>)> = None;
+        for c in contacts {
+            if c.end <= jb.created {
+                continue;
+            }
+            let from = c.start.max(jb.created);
+            if let Some((finish, used)) = fill(&busy, from, c.end, jb.bytes, c.rate / 8.0) {
+                let accepted = (finish + c.delay).max(accept_at(c.to));
+                if accepted < jb.deadline && best.as_ref().is_none_or(|b| accepted < b.0) {
+                    best = Some((accepted, used));
+                }
+            }
+        }
+        match best {
+            Some((t, used)) => {
+                busy.extend(used);
+                busy.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let mut merged: Vec<(f64, f64)> = Vec::with_capacity(busy.len());
+                for (a, b) in busy.drain(..) {
+                    match merged.last_mut() {
+                        Some(m) if a <= m.1 + 1e-9 => m.1 = m.1.max(b),
+                        _ => merged.push((a, b)),
+                    }
+                }
+                busy = merged;
+                out.push((j, Some(t)));
+            }
+            None => out.push((j, None)),
+        }
+    }
+    out
+}
+
 fn peak_of(intervals: &[(f64, f64, f64)]) -> f64 {
     let mut ev: Vec<(f64, f64)> = intervals
         .iter()
@@ -1174,6 +1273,9 @@ struct Opts {
     /// `prefer agreed`: how long (hours) a source waits for an agreed hop
     /// before using another.
     patience: f64,
+    /// Day the scored sources' membership bulletins are issued (`--join-day`;
+    /// 0 = provisioned before deployment): nodes that join late.
+    join_day: f64,
     /// Fraction of actual cross-collective contacts removed (`--drop`), to
     /// test policies against planned contacts that never come.
     drop: f64,
@@ -1323,10 +1425,17 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
     for i in 0..n {
         member_b[i] = bulletins.len();
         bulletins.push(auth[org_of(i)].announce_member(&ids[i], Some(sc.nodes[i].ipn), &[]));
+        // A node that joins late (--join-day) has its membership issued then;
+        // until it is, no copy exists anywhere, stapled or flooded.
+        let issued = if boundary_src[i] {
+            o.join_day * DAY
+        } else {
+            0.0
+        };
         inject.push(
             members_of(org_of(i))
                 .into_iter()
-                .map(|m| (m, 0.0))
+                .map(|m| (m, issued))
                 .collect(),
         );
     }
@@ -1351,7 +1460,12 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
                 bulletins.push(auth[x].announce_peer(spec.orgs[y].name, &roots[y]));
                 inject.push(holders.iter().map(|&h| (h, at)).collect());
                 for m in members_of(y) {
-                    inject[member_b[m]].extend(holders.iter().map(|&h| (h, at)));
+                    let issued = if boundary_src[m] {
+                        o.join_day * DAY
+                    } else {
+                        0.0
+                    };
+                    inject[member_b[m]].extend(holders.iter().map(|&h| (h, at.max(issued))));
                 }
             }
         }
@@ -1365,6 +1479,10 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
     // a peer, i.e. when the sender itself learns of the agreement.
     let mut auth_at: HashMap<(usize, usize), f64> = HashMap::new();
     let mut known_at: HashMap<(usize, usize), f64> = HashMap::new();
+    // peer_at[(r, k)]: first time r's trust store holds collective k's root
+    // (own or peered): when r can check a membership bulletin k issued,
+    // such as one stapled to a bundle.
+    let mut peer_at: HashMap<(usize, usize), f64> = HashMap::new();
     let arrivals_at = |r: usize| -> Vec<(f64, usize)> {
         let mut ev: Vec<(f64, usize)> = (0..bulletins.len())
             .filter(|&bi| arrivals[bi][r].is_finite())
@@ -1397,10 +1515,11 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
                     auth_at.insert((r, s), t);
                 }
             }
-            if boundary_src[r] {
-                let peers: Vec<String> = rx.trust().peers().iter().map(|p| p.to_string()).collect();
-                for (kk, g) in spec.orgs.iter().enumerate() {
-                    if peers.iter().any(|p| p == g.name) {
+            let peers: Vec<String> = rx.trust().peers().iter().map(|p| p.to_string()).collect();
+            for (kk, g) in spec.orgs.iter().enumerate() {
+                if peers.iter().any(|p| p == g.name) {
+                    peer_at.entry((r, kk)).or_insert(t);
+                    if boundary_src[r] {
                         known_at.entry((r, kk)).or_insert(t);
                     }
                 }
@@ -1408,6 +1527,18 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
         }
     }
     let auth_time = |r: usize, s: usize| auth_at.get(&(r, s)).copied().unwrap_or(f64::INFINITY);
+    // With the membership stapled to the bundle, r authorizes s as soon as
+    // it holds s's collective's root, without waiting for the bulletin.
+    // The staple exists only once the membership is issued (--join-day).
+    let staple_time = |r: usize, s: usize| {
+        auth_time(r, s).min(
+            peer_at
+                .get(&(r, org_of(s)))
+                .copied()
+                .unwrap_or(f64::INFINITY)
+                .max(o.join_day * DAY),
+        )
+    };
     let known_time = |s: usize, r: usize| {
         known_at
             .get(&(s, org_of(r)))
@@ -1591,8 +1722,15 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
                         Policy::BulletinOnly => {
                             v.push(seg(c, c.start.max(auth_time(c.to, s)), c.end))
                         }
+                        // No self-certifying binding: a hop that cannot
+                        // check the operator's certificate yet cannot accept
+                        // the bundle at all, so the sender waits as under
+                        // bulletin-only, for the peering root only.
+                        Policy::CertInBundle => {
+                            v.push(seg(c, c.start.max(staple_time(c.to, s)), c.end))
+                        }
                         Policy::SelfAuthAgreed => v.push(seg(c, known, c.end)),
-                        Policy::SelfAuthPrefer => {
+                        Policy::SelfAuthPrefer | Policy::SelfAuthStaple => {
                             // The agreed part, always; the part before the
                             // sender knows of an agreement only if no agreed
                             // hop is reachable within the patience.
@@ -1618,7 +1756,11 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
                 })
                 .collect();
             let segs = single_radio(&cands);
-            let release = |r: usize| if p.holds() { auth_time(r, s) } else { 0.0 };
+            let release = |r: usize| match p {
+                Policy::SelfAuthStaple => staple_time(r, s),
+                _ if p.holds() => auth_time(r, s),
+                _ => 0.0,
+            };
             let served = serve(&jobs, &order, &segs, &release, &mut fv, &mut hv);
             peak_src.insert((s, pi), served.peak_backlog);
             peak_held.insert((s, pi), peak_of(&served.held));
@@ -1859,6 +2001,67 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
         say!(o);
     }
 
+    // ---- hindsight with contention ------------------------------------------
+    // The oracle above ignores that a source's radio is shared by all its
+    // blocks. This places them on it, block by block, each on the contact
+    // that accepts it earliest. The gap from the oracle is what contention
+    // costs; the gap from a policy is what better routing could still win.
+    let mut hs: Vec<Option<f64>> = vec![None; jobs.len()];
+    for &s in &sources {
+        let mut order: Vec<usize> = (0..jobs.len()).filter(|&j| jobs[j].src == s).collect();
+        order.sort_by(|&a, &b| jobs[a].created.total_cmp(&jobs[b].created).then(a.cmp(&b)));
+        let mine: Vec<&Contact> = out[s].iter().map(|&ci| &sc.contacts[ci]).collect();
+        for (j, t) in hindsight(&jobs, &order, &mine, &|r| auth_time(r, s)) {
+            hs[j] = t;
+        }
+    }
+    let win_hs: Vec<f64> = (0..jobs.len())
+        .filter(|&j| in_window[j])
+        .filter_map(|j| hs[j].map(|t| (t - jobs[j].created) / HOUR))
+        .collect();
+    if !win_hs.is_empty() {
+        say!(
+            o,
+            "hindsight with contention (true contacts and authorization times, shared radio): in-window mean {}, {} of {} delivered",
+            fmt_dur(win_hs.iter().sum::<f64>() / win_hs.len() as f64),
+            win_hs.len(),
+            n_win
+        );
+        say!(
+            o,
+            "  policy minus hindsight, in-window blocks  mean       p90       min"
+        );
+        for &p in POLICIES.iter().filter(|p| **p != Policy::Blind) {
+            let mut r: Vec<f64> = (0..jobs.len())
+                .filter(|&j| in_window[j])
+                .filter_map(|j| match (fate[&p][j], hs[j]) {
+                    (Fate::At(a), Some(b)) => Some((a - b) / HOUR),
+                    _ => None,
+                })
+                .collect();
+            if r.is_empty() {
+                continue;
+            }
+            r.sort_by(|a, b| a.total_cmp(b));
+            let signed = |h: f64| {
+                if h < 0.0 {
+                    format!("-{}", fmt_dur(-h))
+                } else {
+                    fmt_dur(h)
+                }
+            };
+            say!(
+                o,
+                "  {:<38} {:>9} {:>9} {:>9}",
+                p.name(),
+                signed(r.iter().sum::<f64>() / r.len() as f64),
+                signed(r[((r.len() - 1) as f64 * 0.9).round() as usize]),
+                signed(r[0])
+            );
+        }
+        say!(o);
+    }
+
     say!(
         o,
         "by source: in-window mean latency | peak backlog at the source | peak held at the boundary"
@@ -1915,11 +2118,13 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
     say!(o);
 
     for p in [
+        Policy::CertInBundle,
         Policy::SelfAuthAny,
         Policy::SelfAuthAgreed,
         Policy::SelfAuthPrefer,
         Policy::SelfAuthPlan,
         Policy::SelfAuthWait,
+        Policy::SelfAuthStaple,
     ] {
         let (mut earlier, mut same, mut later) = (Vec::new(), 0usize, Vec::new());
         let (mut only_sa, mut only_bo) = (0usize, 0usize);
@@ -2062,7 +2267,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: refscenario [lunar|mars|all] [--case federation|cross-support|all] [--peer-day D] \
          [--contacts actual|planned] [--sample-min M] [--late orange|blue] [--dir PATH] \
-         [--suite 87|65|fn] [--load X] [--patience H] [--drop F] [--sweep] [--export-ion DIR]"
+         [--suite 87|65|fn] [--load X] [--patience H] [--join-day J] [--drop F] [--sweep] [--export-ion DIR]"
     );
     std::process::exit(2)
 }
@@ -2079,6 +2284,7 @@ fn main() {
         suite_name: "ML-DSA-87",
         load: 1.0,
         patience: 24.0,
+        join_day: 0.0,
         drop: 0.0,
         quiet: false,
     };
@@ -2133,6 +2339,10 @@ fn main() {
             }
             "--patience" => {
                 opts.patience = num(i);
+                i += 1;
+            }
+            "--join-day" => {
+                opts.join_day = num(i);
                 i += 1;
             }
             "--drop" => {
@@ -2237,6 +2447,7 @@ fn run_sweep(dir: &Path, specs: &[&Spec], cases: &[Case], contacts_file: &str, b
                                 load,
                                 patience: base.patience,
                                 drop: base.drop,
+                                join_day: base.join_day,
                                 quiet: true,
                             };
                             for s in run(spec, &sc, case, &o) {
