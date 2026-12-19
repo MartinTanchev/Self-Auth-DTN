@@ -5,6 +5,8 @@
 #
 #   ./integrations/dtn7/run-local.sh          # mock crypto
 #   PQ=1 ./integrations/dtn7/run-local.sh     # ML-DSA / ML-KEM
+#   BPSEC=1 ./integrations/dtn7/run-local.sh  # bundles as RFC 9171 bundles with the
+#                                             # BPSec security context (POST /insert)
 #
 # Needs, once:  cargo install --locked --bins --examples dtn7   (puts dtnd on PATH)
 #
@@ -77,6 +79,7 @@ timeout 120 "$NODE" listen --api 127.0.0.1:3001 --name b --count 8 > listen.log 
 LISTEN=$!; pids+=($LISTEN)
 sleep 0.5
 A=(--api 127.0.0.1:3000 --to "$DST")
+[ "${BPSEC:-0}" = 1 ] && A+=(--bpsec)
 # Two bundles in the window, then the bulletin: held, then promoted.
 "$NODE" send "${A[@]}" --name a --count 2 --bulletins last
 sleep 1   # epidemic routing does not promise order; give each run a head start

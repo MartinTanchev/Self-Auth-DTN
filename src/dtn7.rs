@@ -88,12 +88,29 @@ impl Dtn7Client {
         self.request("POST", &path, payload).map(|_| ())
     }
 
-    /// The next bundle received on `endpoint`, or `None` if there is none.
-    pub fn receive(&self, endpoint: &str) -> io::Result<Option<Received>> {
+    /// Insert a complete, locally built RFC 9171 bundle (`POST /insert`, the
+    /// CBOR bundle as the body): the path for bundles secured with the
+    /// self-auth BPSec context ([`crate::bpsec::encode`]).
+    pub fn insert(&self, bundle: &[u8]) -> io::Result<()> {
+        self.request("POST", "/insert", bundle).map(|_| ())
+    }
+
+    /// The next whole bundle received on `endpoint` as dtnd hands it out
+    /// (RFC 9171 CBOR), or `None` if there is none.
+    pub fn receive_raw(&self, endpoint: &str) -> io::Result<Option<Vec<u8>>> {
         let body = self.request("GET", &format!("/endpoint?{}", query(endpoint)), &[])?;
         if body.starts_with(b"Nothing to receive") {
             return Ok(None);
         }
+        Ok(Some(body))
+    }
+
+    /// The next bundle received on `endpoint`, or `None` if there is none.
+    pub fn receive(&self, endpoint: &str) -> io::Result<Option<Received>> {
+        let body = match self.receive_raw(endpoint)? {
+            Some(b) => b,
+            None => return Ok(None),
+        };
         match bp7_payload(&body) {
             Ok((source, payload)) => Ok(Some(Received { source, payload })),
             Err(e) => Err(io::Error::new(

@@ -87,6 +87,25 @@ fn main() {
         )
     );
 
+    {
+        use self_auth_dtn::bpsec::{bp7_overhead, Eid};
+        let dst = Eid::parse("ipn:23.42").unwrap();
+        println!("\n  as an RFC 9171 bundle with the BPSec security context (whole bundle,");
+        println!("  primary block with CRC-32C, BIB or BCB, payload block), 1 KiB payload:");
+        for (label, material, mode1) in [
+            ("compact, ipn-named source", false, false),
+            ("compact, self-certifying source EID", false, true),
+            ("full, ipn-named source", true, false),
+        ] {
+            println!(
+                "  {:<44} {:>8}  (payload carriage, before the agent wraps it: {})",
+                label,
+                bp7_overhead(&PQ_SIZES, 0, material, 1024, false, mode1, &dst),
+                o(&PQ_SIZES, 0, material, 1024, false)
+            );
+        }
+    }
+
     println!("\n  overhead relative to payload, post-quantum suite");
     println!(
         "  {:<24} {:>14} {:>14} {:>18}",

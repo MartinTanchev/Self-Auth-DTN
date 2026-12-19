@@ -137,6 +137,15 @@ fn main() {
                 .to_vec(),
         ],
     );
+    {
+        let dst = self_auth_dtn::bpsec::Eid::parse("ipn:23.42").unwrap();
+        let named = Sender::new(&q, SourceName::Ipn(77)).send_plain(b"ipn");
+        let seeds: Vec<Vec<u8>> = [&full0, &delta, &compact, &full1, &sealed, &named]
+            .iter()
+            .map(|b| self_auth_dtn::bpsec::encode(b, SUITE_MOCK, &dst).unwrap())
+            .collect();
+        write(&root, "bpsec_decode", &seeds);
+    }
     write(
         &root,
         "bp7_payload",

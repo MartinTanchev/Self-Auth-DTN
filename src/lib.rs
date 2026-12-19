@@ -33,6 +33,7 @@ mod alloc_prelude {
 }
 
 pub mod aead;
+pub mod bpsec;
 pub mod bulletin;
 pub mod codec;
 pub mod crypto;

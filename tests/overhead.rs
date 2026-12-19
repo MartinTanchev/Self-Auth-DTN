@@ -82,6 +82,46 @@ fn staple_overhead_matches_a_real_stapled_bundle() {
 }
 
 #[test]
+fn bp7_overhead_matches_real_bpsec_bundles() {
+    use self_auth_dtn::bpsec::{self, Eid};
+    let dst = Eid::parse("ipn:23.42").unwrap();
+    let payload = vec![0xABu8; 1024];
+    for rotations in [0u8, 2] {
+        for material in [true, false] {
+            for self_certifying in [true, false] {
+                let mut id = Identity::<MlDsa87>::incept(&[1u8; 32], &[2u8; 32], b"");
+                for i in 0..rotations {
+                    id.rotate(&[10 + i; 32], &[100 + i; 32]);
+                }
+                id.set_next_seq(4_096);
+                let name = if self_certifying {
+                    SourceName::SelfCertifying
+                } else {
+                    SourceName::Ipn(268_484_801)
+                };
+                let mut s = Sender::new(&id, name);
+                s.set_time(1_900_000_000);
+                let b = s.send_plain_with(&payload, material);
+                let real = bpsec::encode(&b, MlDsa87::SUITE, &dst).unwrap().len() - payload.len();
+                assert_eq!(
+                    real,
+                    bpsec::bp7_overhead(
+                        &PQ_SIZES,
+                        rotations as usize,
+                        material,
+                        payload.len(),
+                        false,
+                        self_certifying,
+                        &dst
+                    ),
+                    "rotations {rotations}, material {material}, mode 1 {self_certifying}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn suite_sizes_match_the_backends() {
     assert_eq!(suite_sizes::<MlDsa87>(1568), PQ_SIZES);
 }

@@ -73,6 +73,17 @@ $N send --api 127.0.0.1:3000 --name a --to dtn://node2/sad --bulletins last --co
 $N send --api 127.0.0.1:3000 --name a --to dtn://node2/sad --to-name b --confidential
 ```
 
+## Native BPSec mode
+
+`BPSEC=1 ./integrations/dtn7/run-local.sh` (or `dtn7_node send --bpsec`)
+sends each self-auth bundle as a whole RFC 9171 bundle through
+`POST /insert`, its security in a BIB or BCB with the self-auth context
+(`src/bpsec.rs`), instead of as a payload. Bulletins still travel as
+payloads. The listener decodes both. Unconfirmed against dtnd: that
+`/insert` accepts the bundle, and that dtnd forwards a BIB whose security
+context it does not implement instead of discarding it (RFC 9172 leaves
+that to the node's policy).
+
 ## Interop, not just carriage
 
 Both ends here run this crate, so what this shows is that a second BPv7

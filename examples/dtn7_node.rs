@@ -8,10 +8,14 @@
 //!   dtn7_node listen --api 127.0.0.1:3001 --name b [--count N]
 //!   dtn7_node send   --api 127.0.0.1:3000 --name a \
 //!                    --to dtn://node2/sad --to-name b \
-//!                    [--msg TEXT] [--count N] [--confidential] \
+//!                    [--msg TEXT] [--count N] [--confidential] [--bpsec] \
 //!                    [--bulletins first|last|none] [--material always|first]
 //!   dtn7_node revoke --api 127.0.0.1:3000 --name a --to dtn://node2/sad \
 //!                    [--effective-at UNIX_SECONDS]
+//!
+//! --bpsec sends each bundle as a whole RFC 9171 bundle (POST /insert) with
+//! its security in a BPSec block (self_auth_dtn::bpsec) instead of as a
+//! payload; bulletins still travel as payloads. The listener reads both.
 //!
 //! Common: --agent ENDPOINT (default "sad"), --lifetime SECONDS (default 3600),
 //! --poll-ms MS (default 200).
@@ -26,7 +30,8 @@
 //!
 //! Not yet run against a real dtnd; see integrations/dtn7/README.md.
 
-use self_auth_dtn::dtn7::Dtn7Client;
+use self_auth_dtn::bpsec::{self, Eid};
+use self_auth_dtn::dtn7::{bp7_payload, Dtn7Client};
 use self_auth_dtn::hash::h;
 use self_auth_dtn::prelude::*;
 use self_auth_dtn::rng::OsRng;
@@ -108,6 +113,8 @@ struct Args {
     msg: String,
     count: Option<u64>,
     confidential: bool,
+    /// Send bundles as whole RFC 9171 bundles with the BPSec context.
+    bpsec: bool,
     bulletins: String,
     /// "always" (every bundle full) or "first" (first full, then compact).
     material: String,
@@ -119,7 +126,7 @@ fn usage() -> ! {
         "usage: dtn7_node listen|send|revoke --api HOST:PORT --name NODE \
          [--agent ENDPOINT] [--lifetime S] [--poll-ms MS] [--to EID --to-name NODE] \
          [--msg TEXT] [--count N] \
-         [--confidential] [--bulletins first|last|none] [--material always|first] \
+         [--confidential] [--bpsec] [--bulletins first|last|none] [--material always|first] \
          [--effective-at T]"
     );
     exit(2)
@@ -140,6 +147,7 @@ fn parse() -> Args {
         msg: "hello from self-auth-dtn".into(),
         count: None,
         confidential: false,
+        bpsec: false,
         bulletins: "first".into(),
         material: "always".into(),
         effective_at: None,
@@ -159,6 +167,7 @@ fn parse() -> Args {
             "--bulletins" => a.bulletins = val(),
             "--effective-at" => a.effective_at = Some(val().parse().unwrap_or_else(|_| usage())),
             "--confidential" => a.confidential = true,
+            "--bpsec" => a.bpsec = true,
             "--material" => a.material = it.next().unwrap_or_else(|| usage()),
             _ => usage(),
         }
@@ -231,10 +240,45 @@ impl Endpoint {
     }
 
     /// Poll until a bundle arrives (dtnd's HTTP API has no blocking read).
+    /// Insert a self-auth bundle as a whole RFC 9171 bundle, its security
+    /// in a BPSec block (`--bpsec`).
+    fn insert(&mut self, dst: &str, bundle: &Bundle) {
+        let eid = Eid::parse(dst).unwrap_or_else(|| {
+            eprintln!("--to {dst}: not an EID dtn:... or ipn:N.S");
+            exit(2)
+        });
+        let bytes = bpsec::encode(bundle, SUITE, &eid).unwrap_or_else(|e| {
+            eprintln!("encode: {e:?}");
+            exit(1)
+        });
+        self.c.insert(&bytes).unwrap_or_else(|e| {
+            eprintln!("insert: {e}");
+            exit(1)
+        })
+    }
+
+    /// The next arrival as (source, ADU). A bundle secured with the BPSec
+    /// context is decoded and handed on in the payload-carriage form, so
+    /// both arrive through the same checks.
     fn receive(&mut self) -> (String, Vec<u8>) {
         loop {
-            match self.c.receive(&self.agent) {
-                Ok(Some(r)) => return (r.source, r.payload),
+            match self.c.receive_raw(&self.agent) {
+                Ok(Some(raw)) => {
+                    if let Ok(d) = bpsec::decode(&raw) {
+                        return (
+                            format!("bpsec {}", Eid::self_certifying(&d.bundle.source_id))[..24]
+                                .to_string(),
+                            encode_bundle(&d.bundle, d.suite),
+                        );
+                    }
+                    match bp7_payload(&raw) {
+                        Ok((src, payload)) => return (src, payload),
+                        Err(e) => {
+                            eprintln!("receive: unreadable bundle: {e:?}");
+                            exit(1)
+                        }
+                    }
+                }
                 Ok(None) => std::thread::sleep(self.poll),
                 Err(e) => {
                     eprintln!("receive: {e}");
@@ -311,7 +355,11 @@ fn cmd_send(a: &Args) {
             }
         };
         let adu = encode_bundle(&bundle, SUITE);
-        ep.send(&a.to, &adu);
+        if a.bpsec {
+            ep.insert(&a.to, &bundle);
+        } else {
+            ep.send(&a.to, &adu);
+        }
         let kind = if dest_id.is_some() {
             "confidential"
         } else {

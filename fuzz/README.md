@@ -19,6 +19,7 @@ cargo +nightly fuzz run receiver -- -max_total_time=600
 | `decode_duplicity` | never panics; anything accepted re-encodes to exactly the input; checking it never panics |
 | `snapshot_restore` | restoring arbitrary bytes never panics; whatever restores snapshots to bytes that restore to the same state |
 | `ion_plan` | parsing arbitrary text as an ION contact plan never panics, nor does routing over whatever parses |
+| `bpsec_decode` | decoding arbitrary bytes as a self-auth BPv7 bundle (BPSec context) never panics; whatever decodes re-encodes to a bundle that decodes the same |
 | `bp7_payload` | reading arbitrary bytes as the RFC 9171 bundle dtnd hands an application never panics |
 
 ## Seeds

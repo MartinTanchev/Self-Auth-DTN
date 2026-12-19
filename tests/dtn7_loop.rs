@@ -155,6 +155,27 @@ fn fake_dtnd(node: &'static str) -> (u16, Arc<Mutex<Dtnd>>) {
                         format!("Sent payload with {} bytes", body.len()).as_bytes(),
                     )
                 }
+                "/insert" => {
+                    // A whole bundle from the application: route it to the
+                    // local endpoint its destination EID names.
+                    let dec = self_auth_dtn::bpsec::decode(&body).expect("a self-auth BPv7 bundle");
+                    let local = dec
+                        .destination
+                        .to_string()
+                        .rsplit('/')
+                        .next()
+                        .unwrap()
+                        .to_string();
+                    match d.queues.iter_mut().find(|(n, _)| *n == local) {
+                        Some((_, q)) => q.push_back(body.clone()),
+                        None => panic!("insert to unregistered {local}"),
+                    }
+                    reply(
+                        &mut s,
+                        "200 OK",
+                        format!("Sent {} bytes", body.len()).as_bytes(),
+                    )
+                }
                 "/endpoint" => match d.queues.iter_mut().find(|(n, _)| n == query) {
                     None => reply(&mut s, "400 Bad Request", b"No such endpoint registered!"),
                     Some((_, q)) => match q.pop_front() {
@@ -278,4 +299,27 @@ fn unknown_endpoint_is_an_error() {
 fn stand_in_bundles_parse_as_rfc9171() {
     let (src, p) = bp7_payload(&wrap("dtn://node2/sad", b"x")).unwrap();
     assert_eq!((src.as_str(), p.as_slice()), ("dtn://node1/", &b"x"[..]));
+}
+
+#[test]
+fn bpsec_bundles_go_in_whole_and_come_out_verifiable() {
+    use self_auth_dtn::bpsec::{self, Eid};
+    let (port, _) = fake_dtnd("dtn://node1/");
+    let api = Dtn7Client::new("127.0.0.1", port);
+    api.register("sad").unwrap();
+    let a = Identity::<MockSig>::incept(&[2u8; 32], &[3u8; 32], b"a");
+    let b = Sender::new(&a, SourceName::SelfCertifying).send_plain(b"secured by BPSec");
+    let dst = Eid::parse("dtn://node1/sad").unwrap();
+    api.insert(&bpsec::encode(&b, SUITE_MOCK, &dst).unwrap())
+        .unwrap();
+    let raw = api.receive_raw("sad").unwrap().unwrap();
+    let d = bpsec::decode(&raw).unwrap();
+    assert_eq!(d.bundle, b);
+    let (_, dk) = MockKem::keygen(&[5u8; 32]);
+    let mut rx = Receiver::<MockKem>::new(TrustStore::new("lab", &[0u8; 32]), dk);
+    assert_eq!(
+        rx.accept::<MockSig>(&d.bundle).unwrap().payload,
+        ReceivedPayload::Plain(b"secured by BPSec".to_vec())
+    );
+    assert_eq!(api.receive_raw("sad").unwrap(), None);
 }

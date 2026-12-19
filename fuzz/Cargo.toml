@@ -84,3 +84,10 @@ path = "fuzz_targets/bp7_payload.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "bpsec_decode"
+path = "fuzz_targets/bpsec_decode.rs"
+test = false
+doc = false
+bench = false

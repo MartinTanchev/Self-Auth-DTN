@@ -161,6 +161,18 @@ pub fn encode_self_auth(block: &SelfAuthBlock, alg_suite: u64) -> Vec<u8> {
     buf
 }
 
+/// A delta block: `[base_len, base_head, current_public_key, [events]]`.
+pub(crate) fn put_delta(buf: &mut Vec<u8>, d: &DeltaBlock) {
+    put_array(buf, 4);
+    put_uint(buf, d.base.len as u64);
+    put_bstr(buf, &d.base.head);
+    put_bstr(buf, &d.current_public_key);
+    put_array(buf, d.events.len() as u64);
+    for e in &d.events {
+        put_event(buf, e);
+    }
+}
+
 pub(crate) fn put_event(buf: &mut Vec<u8>, ev: &KeyEvent) {
     put_array(buf, 6);
     put_uint(buf, ev.event_index as u64);
@@ -236,16 +248,7 @@ pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
     put_bstr(&mut buf, &bundle.log_ref.head);
     match (&bundle.material, &bundle.delta) {
         (Some(m), _) => put_bstr(&mut buf, &encode_self_auth(m, alg_suite)),
-        (None, Some(d)) => {
-            put_array(&mut buf, 4);
-            put_uint(&mut buf, d.base.len as u64);
-            put_bstr(&mut buf, &d.base.head);
-            put_bstr(&mut buf, &d.current_public_key);
-            put_array(&mut buf, d.events.len() as u64);
-            for e in &d.events {
-                put_event(&mut buf, e);
-            }
-        }
+        (None, Some(d)) => put_delta(&mut buf, d),
         (None, None) => buf.push(CBOR_NULL),
     }
     match &bundle.payload {
@@ -430,6 +433,29 @@ fn shaped_overhead(
     payload_len: usize,
     confidential: bool,
 ) -> usize {
+    let bundle = shaped_bundle(
+        sizes,
+        rotations,
+        material,
+        delta_events,
+        metadata_len,
+        payload_len,
+        confidential,
+    );
+    encode_bundle(&bundle, sizes.suite).len() - payload_len
+}
+
+/// A bundle of the given shape with zero-filled fields of the suite's sizes,
+/// for byte accounting (here and in [`crate::bpsec`]).
+pub(crate) fn shaped_bundle(
+    sizes: &SuiteSizes,
+    rotations: usize,
+    material: bool,
+    delta_events: Option<usize>,
+    metadata_len: usize,
+    payload_len: usize,
+    confidential: bool,
+) -> Bundle {
     let z = |n: usize| vec![0u8; n];
     let d: Digest = [0u8; DIGEST_LEN];
     let events: Vec<KeyEvent> = (1..=rotations)
@@ -453,7 +479,7 @@ fn shaped_overhead(
     };
     // Creation fields as a clocked source sends them: a 2030 timestamp, a
     // sequence number in the thousands, the default lifetime.
-    let bundle = Bundle {
+    Bundle {
         source_id: d,
         created: Creation {
             time: 1_900_000_000,
@@ -488,8 +514,7 @@ fn shaped_overhead(
             signature: z(sizes.op_sig),
         },
         stapled: None,
-    };
-    encode_bundle(&bundle, sizes.suite).len() - payload_len
+    }
 }
 
 /// Bytes a stapled membership bulletin adds to a bundle: a bulletin from a
@@ -672,6 +697,52 @@ impl<'a> Cur<'a> {
         })
     }
 
+    /// A delta block, as [`put_delta`] writes it.
+    pub(crate) fn delta(&mut self) -> Result<DeltaBlock, WireError> {
+        if self.array()? != 4 {
+            return Err(WireError::Malformed);
+        }
+        let base_len = self.uint()?;
+        if base_len > crate::keylog::MAX_KEY_EVENTS as u64 {
+            return Err(WireError::Malformed);
+        }
+        let base = LogRef {
+            len: base_len as u32,
+            head: self.digest()?,
+        };
+        let current_public_key = self.bstr()?;
+        let n = self.array()?;
+        if n > crate::keylog::MAX_KEY_EVENTS as u64 {
+            return Err(WireError::Malformed);
+        }
+        let mut events = Vec::with_capacity(n as usize);
+        for _ in 0..n {
+            events.push(self.event()?);
+        }
+        Ok(DeltaBlock {
+            base,
+            events,
+            current_public_key,
+        })
+    }
+
+    /// Position, for callers that slice out raw items.
+    pub(crate) fn pos(&self) -> usize {
+        self.p
+    }
+
+    /// A CBOR integer (major type 0 or 1) as i64.
+    pub(crate) fn int(&mut self) -> Result<i64, WireError> {
+        let (major, v) = self.head()?;
+        match major {
+            0 => i64::try_from(v).map_err(|_| WireError::Malformed),
+            1 => i64::try_from(v)
+                .map(|v| -1 - v)
+                .map_err(|_| WireError::Malformed),
+            _ => Err(WireError::UnexpectedType),
+        }
+    }
+
     pub(crate) fn done(&self) -> Result<(), WireError> {
         if self.p == self.d.len() {
             Ok(())
@@ -851,34 +922,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
     let (material, delta) = if c.null()? {
         (None, None)
     } else if c.peek()? >> 5 == 4 {
-        if c.array()? != 4 {
-            return Err(WireError::Malformed);
-        }
-        let base_len = c.uint()?;
-        if base_len > crate::keylog::MAX_KEY_EVENTS as u64 {
-            return Err(WireError::Malformed);
-        }
-        let base = LogRef {
-            len: base_len as u32,
-            head: c.digest()?,
-        };
-        let current_public_key = c.bstr()?;
-        let n = c.array()?;
-        if n > crate::keylog::MAX_KEY_EVENTS as u64 {
-            return Err(WireError::Malformed);
-        }
-        let mut events = Vec::with_capacity(n as usize);
-        for _ in 0..n {
-            events.push(c.event()?);
-        }
-        (
-            None,
-            Some(DeltaBlock {
-                base,
-                events,
-                current_public_key,
-            }),
-        )
+        (None, Some(c.delta()?))
     } else {
         let (inner_suite, block) = decode_self_auth(c.string(2)?)?;
         if inner_suite != alg_suite {
