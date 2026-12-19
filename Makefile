@@ -55,6 +55,7 @@ clippy:
 
 # Needs nightly and cargo-fuzz; see fuzz/README.md.
 fuzz:
+	cargo run -q --example fuzz_corpus -- fuzz/corpus
 	for t in $$(cargo +nightly fuzz list); do cargo +nightly fuzz run $$t -- -max_total_time=60; done
 
 deny:

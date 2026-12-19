@@ -23,6 +23,13 @@ msrv:
   image: rust:1.88
   script:
     - cargo build --all-targets --features "pq ud3tn"
+    - cargo test --features pq
+
+deny:
+  stage: check
+  script:
+    - cargo install cargo-deny --locked
+    - cargo deny check
 
 test:
   stage: test
@@ -31,6 +38,8 @@ test:
     - cargo test --all-targets --features pq
     - cargo test --all-targets --no-default-features --features "mock pq"
     - cargo test --all-targets --features ud3tn
+    - command -v python3 || (apt-get update -qq && apt-get install -y -qq python3)
+    - python3 integrations/lmots_ref.py
 
 build-production:
   stage: test
@@ -52,3 +61,13 @@ examples:
     - cargo run --release --example coverage
     - cargo run --release --example contactplan
     - cargo run --release --example refscenario
+    - cargo run --release --example footprint --features pq
+
+fuzz:
+  # Short smoke run of every target; run longer locally (see fuzz/README.md).
+  stage: test
+  image: rustlang/rust:nightly
+  script:
+    - cargo install cargo-fuzz --locked
+    - cargo run -q --example fuzz_corpus -- fuzz/corpus
+    - for t in $(cargo +nightly fuzz list); do cargo +nightly fuzz run "$t" -- -max_total_time=60; done

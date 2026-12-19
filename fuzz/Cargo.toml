@@ -49,3 +49,31 @@ path = "fuzz_targets/receiver.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "snapshot_restore"
+path = "fuzz_targets/snapshot_restore.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "ion_plan"
+path = "fuzz_targets/ion_plan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_duplicity"
+path = "fuzz_targets/decode_duplicity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "receiver_mutated"
+path = "fuzz_targets/receiver_mutated.rs"
+test = false
+doc = false
+bench = false

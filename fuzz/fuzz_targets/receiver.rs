@@ -13,6 +13,9 @@ fuzz_target!(|data: &[u8]| {
         max_held_bytes: 16384,
         max_pending_bytes: 4096,
         max_seen: 64,
+        max_held_bytes_per_link: 8192,
+        max_pending_bytes_per_link: 2048,
+        max_duplicity_reports: 4,
         ..ReceiverLimits::default()
     };
     let (_, dk) = MockKem::keygen(&[1u8; 32]);

@@ -15,6 +15,28 @@ cargo +nightly fuzz run receiver -- -max_total_time=600
 | `decode_bundle`, `decode_bulletin`, `decode_self_auth` | never panic; anything accepted re-encodes to exactly the input (deterministic CBOR) |
 | `aap2_fields` | the hand-written protobuf reader never panics |
 | `receiver` | bundles and bulletins in any order never panic a receiver; the held-byte budget holds |
+| `receiver_mutated` | valid full, compact, delta and confidential bundles and bulletins, with fuzzer-chosen byte flips, on fuzzer-chosen links: every budget (held, per link, seen) holds after every step, and the resulting state survives a snapshot round trip |
+| `decode_duplicity` | never panics; anything accepted re-encodes to exactly the input; checking it never panics |
+| `snapshot_restore` | restoring arbitrary bytes never panics; whatever restores snapshots to bytes that restore to the same state |
+| `ion_plan` | parsing arbitrary text as an ION contact plan never panics, nor does routing over whatever parses |
 
-Seed the corpus with real frames for faster coverage, for example the ADUs a
-`ud3tn_node` exchange writes, or encodings produced in a test.
+## Seeds
+
+`cargo run --example fuzz_corpus -- fuzz/corpus` writes valid frames of
+every kind (bundles full, compact, delta and confidential; bulletins;
+self-auth blocks; duplicity evidence; snapshots; ION plans) into the
+directories cargo-fuzz reads by default, so the fuzzer starts past the
+decoders. CI and `make fuzz` do this first.
+
+## Overnight
+
+```sh
+tmux new -s fuzz
+HOURS=8 ./scripts/fuzz-overnight.sh
+```
+
+It seeds the corpus, splits the time evenly across the targets, and writes
+`results/fuzz/SUMMARY.txt` (executions and crashes per target) with one log
+per target beside it. Crashes land in `fuzz/artifacts/<target>/` and
+reproduce with `cargo +nightly fuzz run <target> <file>`. Needs Linux, macOS
+or WSL with a nightly toolchain and cargo-fuzz.
