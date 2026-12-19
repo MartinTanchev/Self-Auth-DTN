@@ -107,8 +107,10 @@
 //!            --suite 87|65|fn (87; fn = FN-DSA-1024)  --load X (1.0)  --patience H (24)  --sweep
 //!            --join-day J (0: day the scored sources' memberships are issued)
 //!            --bulletin-share S (1: share of a contact's rate bulletins get)
-//!            --revoke-day R (12: day one source is revoked, for the
+//!            --revoke-day R (12: day each source is revoked, for the
 //!            revocation-propagation report)
+//!            --relay-cap-gb G (0: storage per node for the end-to-end
+//!            report; 0 reports peaks only)
 //!            --drop F (0: fraction of actual cross-collective contacts that
 //!            never come; the plan still lists them)  --export-ion DIR
 
@@ -464,6 +466,7 @@ struct Contact {
 struct Flow {
     info: String,
     src: usize,
+    dst: usize,
     start: f64,
     end: f64,
     adu: f64,
@@ -626,6 +629,10 @@ fn load(root: &Path, spec: &Spec, contacts_file: &str) -> Result<Scenario, Strin
         let src = *by_ipn
             .get(&src_ipn)
             .ok_or_else(|| format!("traffic.json: unknown source ipn:{}", src_ipn))?;
+        let dst_ipn = ipn_node(it.str("dst").ok_or("traffic.json: dst")?)?;
+        let dst = *by_ipn
+            .get(&dst_ipn)
+            .ok_or_else(|| format!("traffic.json: unknown destination ipn:{}", dst_ipn))?;
         let num = |k: &str| {
             it.num(k)
                 .ok_or_else(|| format!("traffic.json: {} missing in '{}'", k, info))
@@ -652,6 +659,7 @@ fn load(root: &Path, spec: &Spec, contacts_file: &str) -> Result<Scenario, Strin
         flows.push(Flow {
             info,
             src,
+            dst,
             start,
             end: if end < 0.0 { horizon } else { end },
             adu,
@@ -957,6 +965,7 @@ enum Fate {
 /// [created, created + step), offered as a unit.
 struct Job {
     src: usize,
+    dst: usize,
     created: f64,
     bytes: f64,
     deadline: f64,
@@ -1292,6 +1301,8 @@ struct Opts {
     /// Share of a contact's rate a bulletin gets (`--bulletin-share`; 1 =
     /// sent at full rate, ahead of data).
     bulletin_share: f64,
+    /// Storage per relay, bytes (`--relay-cap-gb`; 0 = report only).
+    relay_cap: f64,
     /// Day a revocation of one scored source is issued (`--revoke-day`).
     revoke_day: f64,
     /// Day the scored sources' membership bulletins are issued (`--join-day`;
@@ -1619,6 +1630,7 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
             let expiry = t + f.ttl;
             jobs.push(Job {
                 src: f.src,
+                dst: f.dst,
                 created: t,
                 bytes: per_block,
                 deadline: expiry.min(sc.horizon),
@@ -2178,6 +2190,139 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
         say!(o);
     }
 
+    // ---- end to end: from the boundary hop to the destination ------------------
+    // After the boundary hop accepts a block it still has to reach the
+    // flow's destination. Each block takes the earliest route over the
+    // contacts that actually happened (library routing, no contention past
+    // the first hop), and every node on the way stores it from arrival to
+    // departure, the boundary hop including the time it held the block for
+    // authorization. Peak storage per node, and with --relay-cap-gb the
+    // blocks that arrive at a node already over the cap.
+    {
+        let plan = ContactPlan::new(
+            sc.contacts
+                .iter()
+                .map(|c| PlanContact {
+                    from: c.from as u64,
+                    to: c.to as u64,
+                    start: c.start.floor() as u64,
+                    end: c.end.floor() as u64,
+                    rate: ((c.rate / 8.0) as u64).max(1),
+                    owlt: c.delay.ceil() as u64,
+                    confidence: 1.0,
+                })
+                .collect(),
+        );
+        say!(
+            o,
+            "end to end, in-window blocks (boundary hop to destination over actual contacts, no contention after the first hop)"
+        );
+        say!(
+            o,
+            "  {:<28} {:>9} {:>10} {:>10} {:>18}{}",
+            "policy",
+            "delivered",
+            "mean",
+            "p90",
+            "peak storage",
+            if o.relay_cap > 0.0 {
+                "   arrivals over cap"
+            } else {
+                ""
+            }
+        );
+        for p in [
+            Policy::BulletinOnly,
+            Policy::SelfAuthAny,
+            Policy::SelfAuthPrefer,
+            Policy::SelfAuthStaple,
+        ] {
+            let mut lat = Vec::new();
+            let mut stored: Vec<Vec<(f64, f64, f64)>> = vec![Vec::new(); n];
+            for j in (0..jobs.len()).filter(|&j| in_window[j]) {
+                let (done, (r, arrival)) = match (fate[&p][j], hop[&p][j]) {
+                    (Fate::At(d), Some(h)) => (d, h),
+                    _ => continue,
+                };
+                let jb = &jobs[j];
+                if r == jb.dst {
+                    lat.push((done - jb.created) / HOUR);
+                    continue;
+                }
+                let bytes = jb.bytes.ceil() as u64;
+                let Some(route) = plan.earliest_arrival(
+                    r as u64,
+                    jb.dst as u64,
+                    done.ceil() as u64,
+                    bytes,
+                    |_| true,
+                    |_, t| t,
+                ) else {
+                    continue;
+                };
+                if route.delivered_at as f64 > jb.deadline {
+                    continue;
+                }
+                lat.push((route.delivered_at as f64 - jb.created) / HOUR);
+                let (mut t, mut from) = (done.ceil() as u64, arrival);
+                for &ci in &route.hops {
+                    let c = &plan.contacts[ci];
+                    let finish = t.max(c.start) + bytes.div_ceil(c.rate);
+                    stored[c.from as usize].push((from, finish as f64, jb.bytes));
+                    t = finish + c.owlt;
+                    from = t as f64;
+                }
+            }
+            let (mut peak, mut at) = (0.0f64, 0usize);
+            let mut over = 0usize;
+            for (node, iv) in stored.iter().enumerate() {
+                let pk = peak_of(iv);
+                if pk > peak {
+                    (peak, at) = (pk, node);
+                }
+                if o.relay_cap > 0.0 {
+                    // Occupancy at each arrival, the arriving block included.
+                    let mut ev: Vec<(f64, f64)> =
+                        iv.iter().flat_map(|&(a, b, x)| [(a, x), (b, -x)]).collect();
+                    ev.sort_by(|x, y| x.0.total_cmp(&y.0).then(x.1.total_cmp(&y.1)));
+                    let mut cur = 0.0;
+                    for (_, d) in ev {
+                        cur += d;
+                        if d > 0.0 && cur > o.relay_cap {
+                            over += 1;
+                        }
+                    }
+                }
+            }
+            lat.sort_by(|a, b| a.total_cmp(b));
+            let mean = if lat.is_empty() {
+                "-".to_string()
+            } else {
+                fmt_dur(lat.iter().sum::<f64>() / lat.len() as f64)
+            };
+            let p90 = lat
+                .get(((lat.len().max(1) - 1) as f64 * 0.9).round() as usize)
+                .map(|h| fmt_dur(*h))
+                .unwrap_or_else(|| "-".into());
+            say!(
+                o,
+                "  {:<28} {:>9} {:>10} {:>10} {:>10} at {:<5}{}",
+                p.name(),
+                lat.len(),
+                mean,
+                p90,
+                fmt_bytes(peak),
+                sc.nodes[at].label,
+                if o.relay_cap > 0.0 {
+                    format!(" {:>10}", over)
+                } else {
+                    String::new()
+                }
+            );
+        }
+        say!(o);
+    }
+
     say!(
         o,
         "by source: in-window mean latency | peak backlog at the source | peak held at the boundary"
@@ -2383,7 +2528,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: refscenario [lunar|mars|all] [--case federation|cross-support|all] [--peer-day D] \
          [--contacts actual|planned] [--sample-min M] [--late orange|blue] [--dir PATH] \
-         [--suite 87|65|fn] [--load X] [--patience H] [--join-day J] [--bulletin-share S] [--revoke-day R] [--drop F] [--sweep] [--export-ion DIR]"
+         [--suite 87|65|fn] [--load X] [--patience H] [--join-day J] [--bulletin-share S] [--revoke-day R] [--relay-cap-gb G] [--drop F] [--sweep] [--export-ion DIR]"
     );
     std::process::exit(2)
 }
@@ -2402,6 +2547,7 @@ fn main() {
         patience: 24.0,
         join_day: 0.0,
         bulletin_share: 1.0,
+        relay_cap: 0.0,
         revoke_day: 12.0,
         drop: 0.0,
         quiet: false,
@@ -2464,6 +2610,10 @@ fn main() {
                 if !(opts.bulletin_share > 0.0 && opts.bulletin_share <= 1.0) {
                     usage();
                 }
+                i += 1;
+            }
+            "--relay-cap-gb" => {
+                opts.relay_cap = num(i) * 1e9;
                 i += 1;
             }
             "--revoke-day" => {
@@ -2578,6 +2728,7 @@ fn run_sweep(dir: &Path, specs: &[&Spec], cases: &[Case], contacts_file: &str, b
                                 drop: base.drop,
                                 join_day: base.join_day,
                                 bulletin_share: base.bulletin_share,
+                                relay_cap: base.relay_cap,
                                 revoke_day: base.revoke_day,
                                 quiet: true,
                             };
