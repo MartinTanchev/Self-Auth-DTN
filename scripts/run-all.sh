@@ -88,6 +88,7 @@ run 13-footprint-pq        $CARGO run --release --example footprint --features p
 # --- synthetic contact plans (STINT slides) ----------------------------------
 run 20-coverage            $CARGO run --release --example coverage
 run 23-coverage-100-seeds  $CARGO run --release --example coverage -- --seeds 100
+run 24-flood               $CARGO run --release --example flood
 run 21-contactplan-lunar   $CARGO run --release --example contactplan -- lunar
 run 22-contactplan-mars    $CARGO run --release --example contactplan -- mars
 

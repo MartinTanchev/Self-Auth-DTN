@@ -48,6 +48,7 @@ jobs:
           cargo run --example demo
           cargo run --example overhead
           cargo run --release --example coverage
+          cargo run --release --example flood
           cargo run --release --example contactplan
           cargo run --release --example refscenario
           cargo run --release --example footprint --features "pq fndsa"
