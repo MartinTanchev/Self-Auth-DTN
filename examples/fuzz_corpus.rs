@@ -151,4 +151,27 @@ fn main() {
             vec![1, 0, 0, 2, 1, 0, 3, 2, 0, 1, 1, 1, 0, 40, 0xff],
         ],
     );
+
+    // Inputs that once crashed a target (fuzz/regressions/<target>/), so
+    // every fuzz run replays them before mutating anything.
+    let regressions = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/regressions");
+    if let Ok(targets) = std::fs::read_dir(&regressions) {
+        for t in targets.flatten() {
+            let dir = root.join(t.file_name());
+            std::fs::create_dir_all(&dir).expect("create corpus directory");
+            let mut n = 0;
+            for f in std::fs::read_dir(t.path())
+                .expect("regression directory")
+                .flatten()
+            {
+                std::fs::copy(f.path(), dir.join(f.file_name())).expect("copy regression");
+                n += 1;
+            }
+            println!(
+                "{:<20} {} regression input(s)",
+                t.file_name().to_string_lossy(),
+                n
+            );
+        }
+    }
 }

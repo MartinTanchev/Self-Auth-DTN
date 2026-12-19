@@ -27,7 +27,9 @@ cargo +nightly fuzz run receiver -- -max_total_time=600
 every kind (bundles full, compact, delta and confidential; bulletins;
 self-auth blocks; duplicity evidence; snapshots; ION plans; BP7 bundles as
 dtnd delivers them) into the directories cargo-fuzz reads by default, so
-the fuzzer starts past the decoders. CI and `make fuzz` do this first.
+the fuzzer starts past the decoders. It also copies every input under
+`fuzz/regressions/<target>/` (inputs that once crashed a target, kept in
+git) into the corpus, so each run replays them first. CI and `make fuzz` do this first.
 
 ## Overnight
 

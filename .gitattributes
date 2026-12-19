@@ -1,0 +1,2 @@
+# Fuzz inputs are raw bytes: no line-ending conversion, binary diffs.
+fuzz/regressions/** binary

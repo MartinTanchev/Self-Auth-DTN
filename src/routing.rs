@@ -305,7 +305,15 @@ fn ion_time(s: &str) -> Option<u64> {
     let hh: u64 = tt.next()?.parse().ok()?;
     let mm: u64 = tt.next()?.parse().ok()?;
     let ss: u64 = tt.next().unwrap_or("0").parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&day) || hh > 23 || mm > 59 || ss > 60 {
+    // ION writes four-digit years; anything else is refused before the
+    // calendar arithmetic, which would overflow for absurd years.
+    if !(1970..=9999).contains(&y)
+        || !(1..=12).contains(&m)
+        || !(1..=31).contains(&day)
+        || hh > 23
+        || mm > 59
+        || ss > 60
+    {
         return None;
     }
     let days = days_from_civil(y, m, day);
@@ -329,6 +337,28 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn absurd_years_are_refused_not_overflowed() {
+        // Found by the ion_plan fuzz target: a year this large overflowed
+        // the calendar arithmetic (a panic under overflow checks).
+        for t in [
+            "2000000002000000026/12/19-02:00:00",
+            "-9223372036854775808/01/01-00:00:00",
+            "9223372036854775807/03/01-00:00:00",
+            "1969/12/31-23:59:59",
+            "10000/01/01-00:00:00",
+        ] {
+            assert_eq!(ion_time(t), None, "{t}");
+        }
+        assert_eq!(ion_time("1970/01/01-00:00:00"), Some(0));
+        assert_eq!(ion_time("9999/12/31-23:59:59"), Some(253_402_300_799));
+        let plan = format!(
+            "a contact 0 {} 1 2 10",
+            "2000000002000000026/12/19-02:00:00"
+        );
+        assert!(ContactPlan::parse_ion(&plan).is_err());
+    }
 
     fn c(from: NodeNum, to: NodeNum, start: u64, end: u64) -> Contact {
         Contact {
