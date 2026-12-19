@@ -67,7 +67,18 @@
 //! later); trust-on-first-use gives the same schedule but binds whichever key
 //! is presented first, so a first-contact attacker owns the identifier.
 //!
+//! Routing knowledge. "Prefer agreed" looks ahead over the contacts that
+//! actually happen, which no source knows in advance. "Prefer (plan)" makes
+//! the same decision over the planned contact plan while the actual contacts
+//! carry the data: a planned agreed contact that never comes is discovered
+//! only when it fails to start. An oracle (every first hop that actually
+//! happened, true authorization times, no contention, computed with the
+//! library's `routing::Contact`) bounds every policy; each policy's regret
+//! against it is reported for the in-window blocks.
+//!
 //! `--sweep` runs a grid (agreement day, suite, load) and prints CSV.
+//! `--export-ion DIR` writes each scenario's actual and planned contacts as
+//! ION `ionrc` contact plans and checks that they parse back unchanged.
 //!
 //! Not modelled: relay storage limits (peak relay holding is reported), the
 //! relay-to-ground leg, receive-side contention.
@@ -80,8 +91,10 @@
 //!            --peer-day D (10)  --contacts actual|planned (actual)
 //!            --sample-min M (60)  --late orange|blue (orange)  --dir PATH
 //!            --suite 87|65 (87)  --load X (1.0)  --patience H (24)  --sweep
+//!            --export-ion DIR
 
 use self_auth_dtn::prelude::*;
+use self_auth_dtn::routing::{Contact as PlanContact, ContactPlan};
 use self_auth_dtn::wire::{bundle_overhead, SuiteSizes, PQ65_SIZES, PQ_SIZES};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
@@ -443,6 +456,9 @@ struct Flow {
 struct Scenario {
     nodes: Vec<Node>,
     contacts: Vec<Contact>,
+    /// The plan the sources route by (planned_contacts.csv); `contacts` is
+    /// what actually happened (or the plan itself under --contacts planned).
+    planned: Vec<Contact>,
     flows: Vec<Flow>,
     horizon: f64,
     notes: Vec<String>,
@@ -458,6 +474,47 @@ fn ipn_node(eid: &str) -> Result<u64, String> {
 
 fn read(path: &Path) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{}: {}", path.display(), e))
+}
+
+type RawContact = (usize, usize, f64, f64, f64, f64);
+
+/// Read a CCSDS contacts CSV: header row, then
+/// source,destination,start,end,rate,delay,type.
+fn read_contacts(
+    dir: &Path,
+    contacts_file: &str,
+    by_label: &HashMap<String, usize>,
+) -> Result<Vec<RawContact>, String> {
+    let mut raw = Vec::new();
+    for (ln, line) in read(&dir.join(contacts_file))?.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("source") {
+            continue;
+        }
+        let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+        if f.len() < 7 {
+            return Err(format!("{}:{}: expected 7 fields", contacts_file, ln + 1));
+        }
+        let idx = |l: &str| {
+            by_label
+                .get(l)
+                .copied()
+                .ok_or_else(|| format!("{}:{}: unknown node {}", contacts_file, ln + 1, l))
+        };
+        let num = |s: &str| {
+            s.parse::<f64>()
+                .map_err(|_| format!("{}:{}: bad number {}", contacts_file, ln + 1, s))
+        };
+        raw.push((
+            idx(f[0])?,
+            idx(f[1])?,
+            num(f[2])?,
+            num(f[3])?,
+            num(f[4])?,
+            num(f[5])?,
+        ));
+    }
+    Ok(raw)
 }
 
 fn load(root: &Path, spec: &Spec, contacts_file: &str) -> Result<Scenario, String> {
@@ -507,35 +564,12 @@ fn load(root: &Path, spec: &Spec, contacts_file: &str) -> Result<Scenario, Strin
     let by_ipn: HashMap<u64, usize> = nodes.iter().enumerate().map(|(i, n)| (n.ipn, i)).collect();
 
     // Contacts. Header row, then source,destination,start,end,rate,delay,type.
-    let mut raw = Vec::new();
-    for (ln, line) in read(&dir.join(contacts_file))?.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with("source") {
-            continue;
-        }
-        let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-        if f.len() < 7 {
-            return Err(format!("{}:{}: expected 7 fields", contacts_file, ln + 1));
-        }
-        let idx = |l: &str| {
-            by_label
-                .get(l)
-                .copied()
-                .ok_or_else(|| format!("{}:{}: unknown node {}", contacts_file, ln + 1, l))
-        };
-        let num = |s: &str| {
-            s.parse::<f64>()
-                .map_err(|_| format!("{}:{}: bad number {}", contacts_file, ln + 1, s))
-        };
-        raw.push((
-            idx(f[0])?,
-            idx(f[1])?,
-            num(f[2])?,
-            num(f[3])?,
-            num(f[4])?,
-            num(f[5])?,
-        ));
-    }
+    let raw = read_contacts(&dir, contacts_file, &by_label)?;
+    let planned_raw = if dir.join("planned_contacts.csv").exists() {
+        read_contacts(&dir, "planned_contacts.csv", &by_label)?
+    } else {
+        raw.clone()
+    };
     let horizon = raw
         .iter()
         .filter(|r| r.3 >= 0.0)
@@ -544,17 +578,20 @@ fn load(root: &Path, spec: &Spec, contacts_file: &str) -> Result<Scenario, Strin
     if horizon <= 0.0 {
         return Err("no finite contact end; cannot infer the simulation horizon".into());
     }
-    let contacts: Vec<Contact> = raw
-        .into_iter()
-        .map(|(from, to, start, end, rate, delay)| Contact {
-            from,
-            to,
-            start,
-            end: if end < 0.0 { horizon } else { end },
-            rate,
-            delay,
-        })
-        .collect();
+    let finish = |raw: Vec<RawContact>| -> Vec<Contact> {
+        raw.into_iter()
+            .map(|(from, to, start, end, rate, delay)| Contact {
+                from,
+                to,
+                start,
+                end: if end < 0.0 { horizon } else { end },
+                rate,
+                delay,
+            })
+            .collect()
+    };
+    let contacts = finish(raw);
+    let planned = finish(planned_raw);
 
     // Traffic.
     let traffic = parse_json(&read(&dir.join("traffic.json"))?)?;
@@ -607,6 +644,7 @@ fn load(root: &Path, spec: &Spec, contacts_file: &str) -> Result<Scenario, Strin
     Ok(Scenario {
         nodes,
         contacts,
+        planned,
         flows,
         horizon,
         notes,
@@ -676,14 +714,16 @@ enum Policy {
     SelfAuthAny,
     SelfAuthAgreed,
     SelfAuthPrefer,
+    SelfAuthPlan,
 }
 
-const POLICIES: [Policy; 5] = [
+const POLICIES: [Policy; 6] = [
     Policy::Blind,
     Policy::BulletinOnly,
     Policy::SelfAuthAny,
     Policy::SelfAuthAgreed,
     Policy::SelfAuthPrefer,
+    Policy::SelfAuthPlan,
 ];
 
 impl Policy {
@@ -694,6 +734,7 @@ impl Policy {
             Policy::SelfAuthAny => "self-auth, any hop",
             Policy::SelfAuthAgreed => "self-auth, agreed hop",
             Policy::SelfAuthPrefer => "self-auth, prefer agreed",
+            Policy::SelfAuthPlan => "self-auth, prefer (plan)",
         }
     }
     fn short(self) -> &'static str {
@@ -703,12 +744,16 @@ impl Policy {
             Policy::SelfAuthAny => "sa-any",
             Policy::SelfAuthAgreed => "sa-agreed",
             Policy::SelfAuthPrefer => "sa-prefer",
+            Policy::SelfAuthPlan => "sa-plan",
         }
     }
     fn holds(self) -> bool {
         matches!(
             self,
-            Policy::SelfAuthAny | Policy::SelfAuthAgreed | Policy::SelfAuthPrefer
+            Policy::SelfAuthAny
+                | Policy::SelfAuthAgreed
+                | Policy::SelfAuthPrefer
+                | Policy::SelfAuthPlan
         )
     }
 }
@@ -1343,6 +1388,19 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
                 .collect();
             let patience = o.patience * HOUR;
             let agreed_soon = |t: f64| agreed.iter().any(|&(a, e)| a <= t + patience && e > t);
+            // The same look-ahead over the contact *plan*: what a real
+            // source knows. Executed on the contacts that actually happen, a
+            // planned agreed contact that never comes is discovered only
+            // when it fails to start (map against world).
+            let agreed_plan: Vec<(f64, f64)> = sc
+                .planned
+                .iter()
+                .filter(|c| c.from == s)
+                .map(|c| (c.start.max(known_time(s, c.to)), c.end))
+                .filter(|(a, e)| a < e)
+                .collect();
+            let agreed_soon_plan =
+                |t: f64| agreed_plan.iter().any(|&(a, e)| a <= t + patience && e > t);
             let seg = |c: &Contact, t0: f64, t1: f64| Seg {
                 t0,
                 t1,
@@ -1368,6 +1426,12 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
                             // hop is reachable within the patience.
                             v.push(seg(c, known, c.end));
                             if c.start < known && !agreed_soon(c.start) {
+                                v.push(seg(c, c.start, known.min(c.end)));
+                            }
+                        }
+                        Policy::SelfAuthPlan => {
+                            v.push(seg(c, known, c.end));
+                            if c.start < known && !agreed_soon_plan(c.start) {
                                 v.push(seg(c, c.start, known.min(c.end)));
                             }
                         }
@@ -1548,6 +1612,75 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
     );
     say!(o);
 
+    // ---- oracle: the best first hop with hindsight ------------------------------
+    // For each block, the earliest acceptance over every first-hop contact
+    // that actually happened, with the true authorization times and no
+    // contention (library routing: Contact::arrival). No policy can beat it
+    // while respecting authorization, so it bounds the regret of each.
+    let oracle: Vec<Option<f64>> = jobs
+        .iter()
+        .map(|jb| {
+            out[jb.src]
+                .iter()
+                .filter_map(|&ci| {
+                    let c = &sc.contacts[ci];
+                    let pc = PlanContact {
+                        from: c.from as u64,
+                        to: c.to as u64,
+                        start: c.start.floor() as u64,
+                        end: c.end.floor() as u64,
+                        rate: ((c.rate / 8.0) as u64).max(1),
+                        owlt: c.delay.ceil() as u64,
+                        confidence: 1.0,
+                    };
+                    let arrive =
+                        pc.arrival(jb.created.ceil() as u64, jb.bytes.ceil() as u64)? as f64;
+                    let accepted = arrive.max(auth_time(c.to, jb.src));
+                    (accepted <= jb.deadline).then_some(accepted)
+                })
+                .min_by(|a, b| a.total_cmp(b))
+        })
+        .collect();
+    let win_oracle: Vec<f64> = (0..jobs.len())
+        .filter(|&j| in_window[j])
+        .filter_map(|j| oracle[j].map(|t| (t - jobs[j].created) / HOUR))
+        .collect();
+    if !win_oracle.is_empty() {
+        say!(
+            o,
+            "oracle (true contacts and authorization times, no contention): in-window mean {}, {} of {} deliverable",
+            fmt_dur(win_oracle.iter().sum::<f64>() / win_oracle.len() as f64),
+            win_oracle.len(),
+            n_win
+        );
+        say!(
+            o,
+            "  regret vs oracle, in-window blocks       mean       p90       max"
+        );
+        for &p in POLICIES.iter().filter(|p| **p != Policy::Blind) {
+            let mut r: Vec<f64> = (0..jobs.len())
+                .filter(|&j| in_window[j])
+                .filter_map(|j| match (fate[&p][j], oracle[j]) {
+                    (Fate::At(a), Some(b)) => Some(((a - b) / HOUR).max(0.0)),
+                    _ => None,
+                })
+                .collect();
+            if r.is_empty() {
+                continue;
+            }
+            r.sort_by(|a, b| a.total_cmp(b));
+            say!(
+                o,
+                "  {:<38} {:>9} {:>9} {:>9}",
+                p.name(),
+                fmt_dur(r.iter().sum::<f64>() / r.len() as f64),
+                fmt_dur(r[((r.len() - 1) as f64 * 0.9).round() as usize]),
+                fmt_dur(*r.last().unwrap())
+            );
+        }
+        say!(o);
+    }
+
     say!(
         o,
         "by source: in-window mean latency | peak backlog at the source | peak held at the boundary"
@@ -1607,6 +1740,7 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
         Policy::SelfAuthAny,
         Policy::SelfAuthAgreed,
         Policy::SelfAuthPrefer,
+        Policy::SelfAuthPlan,
     ] {
         let (mut earlier, mut same, mut later) = (Vec::new(), 0usize, Vec::new());
         let (mut only_sa, mut only_bo) = (0usize, 0usize);
@@ -1749,7 +1883,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: refscenario [lunar|mars|all] [--case federation|cross-support|all] [--peer-day D] \
          [--contacts actual|planned] [--sample-min M] [--late orange|blue] [--dir PATH] \
-         [--suite 87|65] [--load X] [--patience H] [--sweep]"
+         [--suite 87|65] [--load X] [--patience H] [--sweep] [--export-ion DIR]"
     );
     std::process::exit(2)
 }
@@ -1769,6 +1903,7 @@ fn main() {
         quiet: false,
     };
     let mut sweep = false;
+    let mut export: Option<PathBuf> = None;
     let mut dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("scenarios")
         .join("ccsds");
@@ -1820,6 +1955,10 @@ fn main() {
                 i += 1;
             }
             "--sweep" => sweep = true,
+            "--export-ion" => {
+                export = Some(PathBuf::from(val(i)));
+                i += 1;
+            }
             "-h" | "--help" => usage(),
             s if !s.starts_with('-') => which = s.to_string(),
             _ => usage(),
@@ -1851,6 +1990,10 @@ fn main() {
         _ => usage(),
     };
 
+    if let Some(out) = export {
+        export_ion(&dir, &specs, &out);
+        return;
+    }
     if sweep {
         run_sweep(&dir, &specs, &cases, contacts_file, &opts);
         return;
@@ -1933,6 +2076,62 @@ fn run_sweep(dir: &Path, specs: &[&Spec], cases: &[Case], contacts_file: &str, b
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+/// Write each scenario's actual and planned contacts as ION `ionrc` contact
+/// plans (`a contact` / `a range`, relative times, rates in bytes per
+/// second, one-way light time rounded to whole seconds).
+fn export_ion(dir: &Path, specs: &[&Spec], out: &Path) {
+    if let Err(e) = std::fs::create_dir_all(out) {
+        eprintln!("{}: {}", out.display(), e);
+        std::process::exit(1)
+    }
+    for spec in specs {
+        let sc = match load(dir, spec, "actual_contacts.csv") {
+            Ok(sc) => sc,
+            Err(e) => {
+                eprintln!("{}: {}", spec.key, e);
+                std::process::exit(1)
+            }
+        };
+        for (kind, list) in [("actual", &sc.contacts), ("planned", &sc.planned)] {
+            let plan = ContactPlan::new(
+                list.iter()
+                    .map(|c| PlanContact {
+                        from: sc.nodes[c.from].ipn,
+                        to: sc.nodes[c.to].ipn,
+                        start: c.start.floor() as u64,
+                        end: c.end.floor() as u64,
+                        rate: (c.rate / 8.0).round() as u64,
+                        owlt: c.delay.round() as u64,
+                        confidence: 1.0,
+                    })
+                    .collect(),
+            );
+            let text = format!(
+                "# {} contacts, CCSDS DTN Reference Scenarios {} ({}), CC BY 4.0\n\
+                 # exported by self-auth-dtn refscenario --export-ion\n{}",
+                kind,
+                VERSION,
+                spec.key,
+                plan.to_ion()
+            );
+            // What ION would read back must be what was written.
+            assert_eq!(
+                ContactPlan::parse_ion(&text).expect("exported plan parses"),
+                plan,
+                "ION export round trip"
+            );
+            let path = out.join(format!("{}-{}.ionrc", spec.key, kind));
+            match std::fs::write(&path, text) {
+                Ok(()) => println!("{} ({} contacts)", path.display(), plan.contacts.len()),
+                Err(e) => {
+                    eprintln!("{}: {}", path.display(), e);
+                    std::process::exit(1)
                 }
             }
         }

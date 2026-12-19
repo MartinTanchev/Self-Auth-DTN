@@ -13,6 +13,13 @@
 //!                  re-offers the bundle at every later cross-collective
 //!                  contact until accepted or expired (optimistic baseline:
 //!                  it assumes the sender learns of the rejection at once)
+//!   bulletin-only, custody
+//!                  the same rejection, but the sender learns of it only
+//!                  when the refusal travels back: at its next contact with
+//!                  the refusing hop, or after a custody timeout (1 day).
+//!                  Until then it does not re-offer. Custody as in BPv6 and
+//!                  bundle-in-bundle encapsulation; a more realistic, less
+//!                  optimistic baseline
 //!   self-auth      verify binding from the bundle, hold at the receiver,
 //!                  deliver the moment the receiver can authorize
 //!
@@ -36,6 +43,8 @@ type Kem = MockKem;
 const MIN: u64 = 1;
 const HOUR: u64 = 60 * MIN;
 const DAY: u64 = 24 * HOUR;
+/// How long a custodian waits for a custody signal before re-offering.
+const CUSTODY_TIMEOUT: u64 = DAY;
 
 // Wire cost per bundle, computed by encoding (`wire::bundle_overhead`), for
 // the ML-DSA-87 suite: a full bundle (identity material) on first contact
@@ -652,15 +661,18 @@ fn run(plan: &Plan) {
 
     let mut blind = Stats::new();
     let mut bulletin_only = Stats::new();
+    let mut custody = Stats::new();
     let mut self_auth = Stats::new();
     // Same three, restricted to bundles whose first cross-collective contact
     // fell inside a window (receiver not yet able to authorize the sender).
     let mut w_blind = Stats::new();
     let mut w_bulletin_only = Stats::new();
+    let mut w_custody = Stats::new();
     let mut w_self_auth = Stats::new();
     let mut in_window_jobs = 0usize;
     let mut seen_pair: HashSet<(usize, usize)> = HashSet::new(); // for first-contact overhead, self-auth
     let mut seen_pair_bo: HashSet<(usize, usize)> = HashSet::new();
+    let mut seen_pair_cu: HashSet<(usize, usize)> = HashSet::new();
     let mut held_total: usize = 0;
     let mut deltas: Vec<f64> = Vec::new(); // hours saved per bundle, self-auth vs bulletin-only
     let mut worse = 0usize;
@@ -730,6 +742,38 @@ fn run(plan: &Plan) {
             }
         }
 
+        // bulletin-only with custody: a refusal reaches the sender at its next
+        // contact with the refusing hop (or after the custody timeout); only
+        // then does it re-offer, to whichever hop it meets next.
+        let mut o_cu = Outcome {
+            delivered_at: None,
+            transmissions: 0,
+            bytes: 0,
+        };
+        let mut ready = job.created;
+        while let Some(&&(t, rx)) = opps.iter().find(|&&&(t, _)| t >= ready) {
+            o_cu.transmissions += 1;
+            o_cu.bytes += tx_cost(&mut seen_pair_cu, rx, job.src);
+            let ok = auth_at
+                .get(&(rx, job.src))
+                .map(|&ta| ta <= t)
+                .unwrap_or(false);
+            if ok {
+                o_cu.delivered_at = Some(t);
+                break;
+            }
+            let back = opps
+                .iter()
+                .find(|&&&(tb, r)| r == rx && tb > t)
+                .map(|&&(tb, _)| tb);
+            ready = back
+                .unwrap_or(u64::MAX)
+                .min(t.saturating_add(CUSTODY_TIMEOUT));
+            if ready >= expiry {
+                break;
+            }
+        }
+
         // self-auth: one transmission, held at the boundary until authorizable.
         let mut o_sa = Outcome {
             delivered_at: None,
@@ -761,6 +805,7 @@ fn run(plan: &Plan) {
 
         blind.add(job.created, &o_blind);
         bulletin_only.add(job.created, &o_bo);
+        custody.add(job.created, &o_cu);
         self_auth.add(job.created, &o_sa);
         if let Some(&&(t, rx)) = opps.first() {
             let in_window = auth_at
@@ -771,6 +816,7 @@ fn run(plan: &Plan) {
                 in_window_jobs += 1;
                 w_blind.add(job.created, &o_blind);
                 w_bulletin_only.add(job.created, &o_bo);
+                w_custody.add(job.created, &o_cu);
                 w_self_auth.add(job.created, &o_sa);
             }
         }
@@ -842,6 +888,7 @@ fn run(plan: &Plan) {
     for (name, s) in [
         ("blind", &blind),
         ("bulletin-only", &bulletin_only),
+        ("bo, custody", &custody),
         ("self-auth", &self_auth),
     ] {
         println!(
@@ -867,6 +914,7 @@ fn run(plan: &Plan) {
     for (name, s) in [
         ("blind", &w_blind),
         ("bulletin-only", &w_bulletin_only),
+        ("bo, custody", &w_custody),
         ("self-auth", &w_self_auth),
     ] {
         println!(
@@ -933,6 +981,7 @@ fn run(plan: &Plan) {
     for (name, s) in [
         ("blind", &w_blind),
         ("bulletin-only", &w_bulletin_only),
+        ("bo, custody", &w_custody),
         ("self-auth", &w_self_auth),
     ] {
         let mut v = s.latencies.clone();
