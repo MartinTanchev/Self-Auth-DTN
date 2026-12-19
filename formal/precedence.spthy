@@ -1,0 +1,160 @@
+theory SelfAuthPrecedence
+begin
+
+/*
+ * self-auth-dtn 0.10/0.11: membership precedence (src/trust.rs). The own
+ * collective's record outranks any peer's, whatever the arrival order; a
+ * peer speaks only for nodes the own collective has not vouched for; two
+ * peers claiming one node leave it contested, with no KEM key until the own
+ * collective vouches.
+ *
+ * STATUS: written without a Tamarin run. Expected verdicts are listed in
+ * prove-lemmas.sh; until they are confirmed there, treat this file as a
+ * proof sketch, not a result.
+ *
+ * Properties:
+ *   own_key_wins         once the own collective's membership for a node has
+ *                        arrived, every KEM key used for that node was
+ *                        issued by the own collective, even with every peer
+ *                        root compromised and bulletins in any order
+ *   contested_needs_own  two peers claiming one node yield a KEM key only
+ *                        if the own collective vouched for it
+ *   exec_peer_key        sanity: a peer's member gets a key from the peer
+ *
+ * Run with -D=V09 for 0.9, where the first bulletin to arrive owned the
+ * record and the own collective's later membership was refused. There,
+ * own_key_wins is expected to be FALSIFIED: a compromised peer's bulletin
+ * arriving first sets the key confidential traffic is sealed to.
+ *
+ * Abstractions. One receiver; its trust state is persistent facts plus
+ * the code's decision rules as restrictions over the order of applied
+ * bulletins (the receiver's real state is a map updated in arrival order;
+ * the restrictions say what that map holds when a key is looked up).
+ * Bulletin sequence numbers, expiry and revocation are out of scope (they
+ * are in trust.spthy). The own root key is never revealed; peer root keys
+ * may all be.
+ */
+
+builtins: revealing-signing
+
+/* Roots. Exactly one own collective. */
+rule OwnRoot:
+    [ Fr(~k) ] --[ OwnRoot(), OnlyOnce('own') ]-> [ !OwnSk(~k), !OwnPk(pk(~k)), Out(pk(~k)) ]
+
+rule PeerRoot:
+    [ Fr(~k) ] --> [ !PeerSk(~k), !PeerPk(pk(~k)), Out(pk(~k)) ]
+
+rule RevealPeer:
+    [ !PeerSk(k) ] --[ RevealPeer(pk(k)) ]-> [ Out(k) ]
+
+restriction only_once:
+  "All x #i #j. OnlyOnce(x) @ #i & OnlyOnce(x) @ #j ==> #i = #j"
+
+/* The own collective vouches for a node and publishes its KEM key. */
+rule OwnIssue:
+    [ !OwnSk(k), Fr(~node), Fr(~kem) ]
+  --[ OwnIssued(~node, ~kem) ]->
+    [ Out(revealSign(<'member', ~node, ~kem>, k)) ]
+
+/* A peer collective does the same for its nodes; with its key revealed,
+ * the attacker signs whatever it likes in the peer's name. */
+rule PeerIssue:
+    [ !PeerSk(k), Fr(~node), Fr(~kem) ]
+  -->
+    [ Out(revealSign(<'member', ~node, ~kem>, k)) ]
+
+/* ---------------------------------------------------------------------------
+ * Receiver: applying membership bulletins.
+ */
+#ifdef V09
+/* 0.9: the first record wins. The own bulletin is applied only if no peer
+ * record exists, and otherwise received and refused
+ * (MemberOfAnotherCollective). */
+rule ApplyOwn:
+    [ !OwnPk(pk(k)), In(revealSign(<'member', x, kem>, k)) ]
+  --[ OwnReceived(x, kem), OwnApplied(x, kem), NoPeerYet(x) ]->
+    [ !OwnRec(x, kem) ]
+
+rule RefuseOwn:
+    [ !OwnPk(pk(k)), In(revealSign(<'member', x, kem>, k)) ]
+  --[ OwnReceived(x, kem), PeerFirst(x) ]->
+    [ ]
+#else
+rule ApplyOwn:
+    [ !OwnPk(pk(k)), In(revealSign(<'member', x, kem>, k)) ]
+  --[ OwnReceived(x, kem), OwnApplied(x, kem) ]->
+    [ !OwnRec(x, kem) ]
+#endif
+
+#ifdef V09
+/* 0.9: a peer record is refused once the own collective's exists too. */
+rule ApplyPeer:
+    [ !PeerPk(pk(k)), In(revealSign(<'member', x, kem>, k)) ]
+  --[ PeerApplied(x, kem, pk(k)), NoOwnYet(x) ]->
+    [ !PeerRec(x, kem, pk(k)) ]
+#else
+rule ApplyPeer:
+    [ !PeerPk(pk(k)), In(revealSign(<'member', x, kem>, k)) ]
+  --[ PeerApplied(x, kem, pk(k)) ]->
+    [ !PeerRec(x, kem, pk(k)) ]
+#endif
+
+/* Looking up the key confidential traffic to x is sealed to. */
+rule KeyFromOwn:
+    [ !OwnRec(x, kem) ]
+  --[ KemFor(x, kem) ]->
+    [ ]
+
+#ifdef V09
+/* 0.9: a peer record stands once applied. */
+rule KeyFromPeer:
+    [ !PeerRec(x, kem, p) ]
+  --[ KemFor(x, kem), PeerOwns(x, p) ]->
+    [ ]
+#else
+/* 0.10: a peer record gives a key only if the own collective has not
+ * vouched for x and no other peer claims it. */
+rule KeyFromPeer:
+    [ !PeerRec(x, kem, p) ]
+  --[ KemFor(x, kem), NoOwnYet(x), Uncontested(x, p) ]->
+    [ ]
+#endif
+
+restriction no_own_yet:
+  "All x #i. NoOwnYet(x) @ #i ==> not (Ex kem #j. OwnApplied(x, kem) @ #j & #j < #i)"
+
+restriction uncontested:
+  "All x p #i. Uncontested(x, p) @ #i ==>
+     not (Ex kem q #j. PeerApplied(x, kem, q) @ #j & #j < #i & not (q = p))"
+
+/* 0.9's first-arrival rule: the own record is applied only while no peer
+ * record exists, and refused once one does. */
+restriction no_peer_yet:
+  "All x #i. NoPeerYet(x) @ #i ==> not (Ex kem p #j. PeerApplied(x, kem, p) @ #j & #j < #i)"
+
+restriction peer_first:
+  "All x #i. PeerFirst(x) @ #i ==> (Ex kem p #j. PeerApplied(x, kem, p) @ #j & #j < #i)"
+
+/* ---------------------------------------------------------------------------
+ * Lemmas
+ */
+lemma exec_peer_key:
+  exists-trace
+  "Ex x kem p #i #j. PeerApplied(x, kem, p) @ #i & KemFor(x, kem) @ #j"
+
+/* The key used for an own member is the own collective's. Once the own
+ * membership bulletin has *arrived* (stated on receipt, not on application,
+ * so a design that refuses it cannot pass vacuously), no peer, however
+ * compromised and whenever its bulletin arrived, chooses the key. */
+lemma own_key_wins:
+  "All x kem0 kem #i #j.
+     OwnReceived(x, kem0) @ #i & KemFor(x, kem) @ #j & #i < #j
+     ==> (Ex #l. OwnIssued(x, kem) @ #l)"
+
+lemma contested_needs_own:
+  "All x kem k1 k2 p1 p2 #i1 #i2 #j.
+     PeerApplied(x, k1, p1) @ #i1 & PeerApplied(x, k2, p2) @ #i2 & not (p1 = p2)
+     & #i1 < #j & #i2 < #j & KemFor(x, kem) @ #j
+     ==> (Ex k0 #l. OwnApplied(x, k0) @ #l & #l < #j)"
+
+end

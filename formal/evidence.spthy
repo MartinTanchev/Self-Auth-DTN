@@ -1,0 +1,127 @@
+theory SelfAuthEvidence
+begin
+
+/*
+ * self-auth-dtn 0.10/0.11: duplicity evidence carries the path from the
+ * identifier (src/keylog.rs, DuplicityEvidence and verify_duplicity), and
+ * establishment keys are one-time (OneTimeScheme::sign_once consumes the
+ * secret).
+ *
+ * STATUS: written without a Tamarin run. Expected verdicts are listed in
+ * prove-lemmas.sh; until they are confirmed there, treat this file as a
+ * proof sketch, not a result.
+ *
+ * Properties:
+ *   evidence_sound          valid evidence against an honestly incepted
+ *                           identifier implies one of its establishment keys
+ *                           was revealed first (the holder never signs twice)
+ *   one_time_establishment  an honest holder signs with each establishment
+ *                           key exactly once
+ *   exec_evidence           sanity: evidence can be produced after a reveal
+ *
+ * Run with -D=NOPATH for the 0.9 verifier, which took the accused identifier
+ * from the evidence instead of walking the path to it. There,
+ * evidence_sound is expected to be FALSIFIED: the counterexample is the
+ * framing attack (an equivocation in the attacker's own log, labelled with
+ * an honest identifier).
+ *
+ * Abstractions. Signatures and hashes are perfect. Inception signatures are
+ * not modelled (no property here depends on them). A key event is
+ * <prior head, revealed establishment key, operational commitment, next
+ * establishment commitment>; the new head is its hash. Operational keys
+ * appear only through their commitment.
+ */
+
+builtins: hashing, revealing-signing
+
+/* ---------------------------------------------------------------------------
+ * Holder (Identity). The linear Holder fact carries the one pending
+ * establishment secret; rotating consumes it, which is sign_once.
+ */
+rule Incept:
+    let c1 = h(pk(~est1))
+        inc = <'inc', pk(~op0), c1>
+        id = h(inc)
+    in
+    [ Fr(~op0), Fr(~est1) ]
+  --[ Incepted(id) ]->
+    [ Holder(id, id, ~est1), Out(inc) ]
+
+rule Rotate:
+    let ev = <head, pk(~est), h(pk(~op)), h(pk(~nest))>
+    in
+    [ Holder(id, head, ~est), Fr(~op), Fr(~nest) ]
+  --[ EstSigned(id, pk(~est), ev) ]->
+    [ Holder(id, h(ev), ~nest), Out(revealSign(ev, ~est)) ]
+
+/* Compromise of the pending establishment key. */
+rule RevealEst:
+    [ Holder(id, head, ~est) ]
+  --[ RevealEst(id, pk(~est)) ]->
+    [ Holder(id, head, ~est), Out(~est) ]
+
+/* ---------------------------------------------------------------------------
+ * Verifier (verify_duplicity). It walks the presented path from the
+ * inception record: each step must reveal the committed key and be signed
+ * by it. !VChain(id, head, next commitment).
+ */
+rule VStart:
+    let id = h(<'inc', opk, c>)
+    in
+    [ In(<'inc', opk, c>) ]
+  -->
+    [ !VChain(id, id, c) ]
+
+rule VStep:
+    let ev = <head, pk(esk), oc, nc>
+    in
+    [ !VChain(id, head, h(pk(esk))), In(revealSign(ev, esk)) ]
+  -->
+    [ !VChain(id, h(ev), nc) ]
+
+#ifdef NOPATH
+/* 0.9: the accused identifier is whatever the evidence names; the two
+ * events only have to share a position in *some* chain. */
+rule VEvidence:
+    let ev1 = <head, pk(esk), oc1, nc1>
+        ev2 = <head, pk(esk), oc2, nc2>
+    in
+    [ !VChain(other, head, h(pk(esk))), In(id),
+      In(revealSign(ev1, esk)), In(revealSign(ev2, esk)) ]
+  --[ EvidenceAccepted(id, pk(esk)), Neq(<oc1, nc1>, <oc2, nc2>) ]->
+    [ ]
+#else
+rule VEvidence:
+    let ev1 = <head, pk(esk), oc1, nc1>
+        ev2 = <head, pk(esk), oc2, nc2>
+    in
+    [ !VChain(id, head, h(pk(esk))),
+      In(revealSign(ev1, esk)), In(revealSign(ev2, esk)) ]
+  --[ EvidenceAccepted(id, pk(esk)), Neq(<oc1, nc1>, <oc2, nc2>) ]->
+    [ ]
+#endif
+
+restriction neq:
+  "All x y #i. Neq(x, y) @ #i ==> not (x = y)"
+
+/* ---------------------------------------------------------------------------
+ * Lemmas
+ */
+lemma exec_evidence:
+  exists-trace
+  "Ex id epk #i #k. EvidenceAccepted(id, epk) @ #i & Incepted(id) @ #k"
+
+lemma one_time_establishment:
+  "All id epk e1 e2 #i #j.
+     EstSigned(id, epk, e1) @ #i & EstSigned(id, epk, e2) @ #j ==> #i = #j"
+
+/* Some establishment key of the identifier was revealed. Not necessarily
+ * the one the evidence names: after revealing est1, an attacker can fork at
+ * position 1, commit to a key of its own, and equivocate with that key at
+ * position 2. That is still a compromised identity, correctly accused. */
+lemma evidence_sound:
+  "All id epk #i #k.
+     EvidenceAccepted(id, epk) @ #i & Incepted(id) @ #k
+     ==> (Ex ek #j. RevealEst(id, ek) @ #j & #j < #i)"
+
+end

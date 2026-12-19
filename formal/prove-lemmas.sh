@@ -91,6 +91,14 @@ keylog|-|first_seen_no_branch_switch|verified
 keylog|-|next_key_theft_takes_over|verified
 keylog|-|fork_wins_where_seen_first|verified
 keylog|V08|no_takeover_without_next_key|falsified
+evidence|-|exec_evidence|verified
+evidence|-|one_time_establishment|verified
+evidence|-|evidence_sound|verified
+evidence|NOPATH|evidence_sound|falsified
+precedence|-|exec_peer_key|verified
+precedence|-|own_key_wins|verified
+precedence|-|contested_needs_own|verified
+precedence|V09|own_key_wins|falsified
 '
 
 # Result of one log: verified | falsified | incomplete | "" (none found).

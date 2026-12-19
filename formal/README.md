@@ -15,20 +15,29 @@ the KEM and the AEAD are ideal.
 > seconds; the slowest is about 100 s. Getting there took several
 > restructurings, recorded under "If a proof does not terminate".
 
-> **Not yet modelled (0.10).** The theories describe 0.9. Three changes in
-> 0.10 need model work, each with the shape of a lemma:
+> **0.10 changes: modelled, not yet run.** The theories above describe 0.9.
+> Two new theories cover 0.10's changes. They were written without a
+> Tamarin run; until `prove-lemmas.sh` confirms the expected verdicts below,
+> treat them as proof sketches.
 >
-> - `trust.spthy`: let membership and revocation bulletins from any issuer
->   arrive in any order, and prove that a KEM key a receiver hands out for a
->   member of its own collective was issued by its own collective
->   (own-collective precedence), with a `-D=V09` control in which the first
->   arrival owns the record (must be falsified).
-> - `keylog.spthy`: prove that verified duplicity evidence implies two
->   signatures by an establishment key of the accused identifier's own log
->   (evidence carries the path), with a control that drops the path (must be
->   falsified by an attacker equivocating in its own log).
-> - One-time establishment keys: model the second signature as revealing the
->   key, and check that forgery is only reachable after duplicity.
+> - `precedence.spthy`: membership bulletins from the own collective and
+>   from (possibly compromised) peers arrive in any order.
+>   `own_key_wins`: once the own collective's membership for a node has
+>   arrived, every KEM key used for it was issued by the own collective.
+>   `contested_needs_own`: two peers claiming one node yield no key unless
+>   the own collective vouched. Control `-D=V09` (first arrival owns the
+>   record): `own_key_wins` must be falsified.
+> - `evidence.spthy`: the verifier walks the evidence's path from the
+>   identifier. `evidence_sound`: valid evidence against an honestly
+>   incepted identifier implies one of its establishment keys was revealed
+>   first. `one_time_establishment`: the holder signs with each
+>   establishment key once. Control `-D=NOPATH` (the 0.9 verifier, which
+>   took the accused identifier from the evidence): `evidence_sound` must
+>   be falsified by the framing attack.
+>
+> Still open: a second LM-OTS signature leaks enough of the key to forge;
+> the model treats establishment keys as unforgeable until revealed and
+> proves only that the honest holder never signs twice.
 
 ## Running
 
