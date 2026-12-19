@@ -1,4 +1,4 @@
-.PHONY: test demo overhead coverage contactplan refscenario sweep formal bench pq nostd ud3tn dtn7 fmt clippy fuzz deny lmots-ref clean
+.PHONY: test demo overhead coverage contactplan refscenario sweep formal bench pq nostd ud3tn dtn7 fmt clippy fuzz deny lmots-ref cddl clean
 
 test:
 	cargo test --all-targets
@@ -69,6 +69,11 @@ deny:
 # The independent Python LM-OTS reference must agree with the Rust KAT.
 lmots-ref:
 	python3 integrations/lmots_ref.py
+
+# Every wire encoder's output against spec/self-auth-dtn.cddl.
+cddl:
+	cargo run -q --example fuzz_corpus -- target/cddl-corpus
+	python3 scripts/cddl_check.py spec/self-auth-dtn.cddl --corpus target/cddl-corpus
 
 clean:
 	cargo clean

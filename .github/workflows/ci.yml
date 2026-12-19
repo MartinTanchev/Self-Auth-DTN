@@ -33,6 +33,10 @@ jobs:
         run: cargo test --all-targets --features "ud3tn dtn7"
       - name: LM-OTS reference implementation agrees
         run: python3 integrations/lmots_ref.py
+      - name: encoders match the CDDL (spec/self-auth-dtn.cddl)
+        run: |
+          cargo run -q --example fuzz_corpus -- target/cddl-corpus
+          python3 scripts/cddl_check.py spec/self-auth-dtn.cddl --corpus target/cddl-corpus
       - name: examples
         run: |
           cargo run --example demo

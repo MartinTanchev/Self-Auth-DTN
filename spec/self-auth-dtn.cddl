@@ -1,0 +1,173 @@
+; self-auth-dtn wire format, version 4 (crate 0.11), in CDDL (RFC 8610).
+;
+; All items use deterministic CBOR (RFC 8949, section 4.2.1): the shortest
+; form of every integer and length, definite lengths. The one exception is
+; the RFC 9171 bundle itself, an indefinite-length array as BPv7 requires.
+; Decoders refuse trailing bytes and every non-shortest form, so each value
+; has exactly one encoding.
+;
+; Checked against what the encoders write by scripts/cddl_check.py (CI and
+; `make cddl`). Constraints CDDL cannot express are noted in comments.
+
+; ===========================================================================
+; Common
+; ===========================================================================
+
+digest = bstr .size 48             ; SHA-384
+node-id = digest                   ; the self-certifying identifier
+log-len = 0..64                    ; key-log length (MAX_KEY_EVENTS)
+
+inception-record = [
+  first-key: bstr,                 ; first operational public key
+  next-commitment: digest,         ; commitment to the first establishment key
+  metadata: bstr,
+]
+
+key-event = [
+  index: uint,
+  revealed-key: bstr,              ; the establishment key this event reveals
+  operational-commitment: digest,
+  next-commitment: digest,
+  prior-hash: digest,
+  signature: bstr,                 ; by the revealed (one-time) key
+]
+
+; Identity material carried by a full bundle.
+self-auth-block = [
+  4,                               ; wire version
+  suite: uint,
+  inception-record,
+  inception-sig: bstr,
+  current-key: bstr,               ; empty = the inception key (no rotations only)
+  rotations: [* key-event],        ; at most 64
+]
+
+; The events a receiver holding an earlier log lacks.
+delta = [
+  base-len: log-len,
+  base-head: digest,
+  current-key: bstr,
+  events: [* key-event],           ; at most 64
+]
+
+bcb = [
+  kem-ciphertext: bstr,
+  kem-epoch: uint,
+  sealed: bstr,                    ; AEAD ciphertext || tag
+]
+
+; ===========================================================================
+; Payload carriage: ADUs carried as the payload of an ordinary bundle
+; ===========================================================================
+
+adu = bundle-adu / bulletin-adu / duplicity-adu
+
+source-name = (0, 0) // (1, ipn: uint)     ; self-certifying, or an ipn number
+carried-payload = (0, plaintext: bstr) // (1, sealed: bstr .cbor bcb)
+
+bundle-adu = [
+  1,                               ; ADU_BUNDLE
+  4,                               ; wire version
+  suite: uint,
+  source-id: node-id,
+  created-time: uint,              ; seconds; 0 = no clock
+  created-seq: uint,
+  lifetime: uint,                  ; seconds
+  source-name,
+  log-len: log-len,
+  log-head: digest,
+  material: null / bstr .cbor self-auth-block / delta,
+  carried-payload,
+  signature: bstr,                 ; BIB: by the current operational key
+  ? stapled: bstr .cbor membership-bulletin,   ; present only when stapled
+]
+
+bulletin-adu = [
+  2,                               ; ADU_BULLETIN
+  4,
+  issuer: tstr,
+  seq: uint,
+  expires-at: uint,                ; 0 = no expiry
+  body: membership-body / peering-body / revocation-body,
+  signature: bstr,                 ; by the issuer's root key
+]
+
+membership-bulletin = [
+  2, 4,
+  issuer: tstr,
+  seq: uint,
+  expires-at: uint,
+  body: membership-body,
+  signature: bstr,
+]
+
+; ipn-present 0 requires ipn 0.
+membership-body = [1, node-id, ipn-present: 0..1, ipn: uint, kem-key: bstr, kem-epoch: uint]
+; An empty peer-root-key withdraws the peering.
+peering-body = [2, peer-name: tstr, peer-root-key: bstr]
+; reason: 1 key compromise, 2 superseded, 3 unspecified, 4 equivocation
+revocation-body = [3, node-id, reason: 1..4, effective-at: uint]
+
+duplicity-adu = [
+  3,                               ; ADU_DUPLICITY
+  4,
+  suite: uint,
+  accused: node-id,
+  inception-record,
+  inception-sig: bstr,
+  prefix: [* key-event],           ; path from the inception to the fork
+  first-seen: key-event,
+  conflicting: key-event,
+]
+
+; ===========================================================================
+; Native: an RFC 9171 bundle with the self-auth BPSec security context
+; ===========================================================================
+
+eid = [1, 0] / [1, tstr] / [2, [uint, uint]]   ; dtn:none, dtn:..., ipn:N.S
+
+; As written: version 7, "must not fragment", CRC-32C. Times in ms.
+; A self-certifying source is dtn://<identifier in lowercase hex>/.
+primary-block = [
+  7,
+  flags: uint,
+  crc-type: 1..2,
+  destination: eid,
+  source: eid,
+  report-to: eid,
+  creation: [time-ms: uint, seq: uint],    ; time-ms a multiple of 1000
+  lifetime-ms: uint,                       ; a multiple of 1000
+  crc: bstr .size (2..4),
+]
+
+; Blocks an agent may add (hop count, previous node, bundle age).
+other-block = [type: uint, number: uint, flags: uint, 0, data: bstr] /
+              [type: uint, number: uint, flags: uint, 1..2, data: bstr, crc: bstr .size (2..4)]
+
+; A BIB (11) for a plain bundle, a BCB (12) for a confidential one.
+self-auth-security-block = [11 / 12, 2, flags: uint, 0, asb: bstr .cborseq self-auth-asb]
+
+payload-block = [1, 1, flags: uint, 0, data: bstr]   ; last; data sealed under a BCB
+
+bpv7-bundle = [primary-block, * other-block, self-auth-security-block, * other-block, payload-block]
+
+; The Abstract Security Block (RFC 9172, section 3.6), written as a CBOR
+; sequence inside the block data.
+self-auth-asb = [
+  targets: [1],                    ; the payload
+  context-id: -1453,               ; local range until IANA assigns one
+  context-flags: 1,                ; parameters present
+  security-source: eid,            ; equals the bundle source
+  parameters: [+ sa-parameter],    ; ascending ids, each once; 1, 2, 3 required;
+                                   ; at most one of 4 and 5; 7 and 8 iff BCB
+  results: [[[1, signature: bstr]]],
+]
+
+sa-parameter = [1, suite: uint] /
+               [2, source-id: node-id] /
+               [3, [log-len, digest]] /
+               [4, bstr .cbor self-auth-block] /
+               [5, delta] /
+               [6, bstr .cbor membership-bulletin] /
+               [7, kem-ciphertext: bstr] /
+               [8, kem-epoch: uint]
