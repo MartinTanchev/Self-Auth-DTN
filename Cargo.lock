@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "self-auth-dtn"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "chacha20poly1305",
  "fips203",

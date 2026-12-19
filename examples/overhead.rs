@@ -109,6 +109,14 @@ fn main() {
             o(&PQ_SIZES, k, full, 1024, false)
         );
     }
+    for k in [1usize, 2] {
+        println!(
+            "  {:<44} {:>8}  (ML-DSA-87: {})",
+            format!("delta, {k} new event(s)"),
+            delta_overhead(&PQ65_SIZES, k, 1024, false),
+            delta_overhead(&PQ_SIZES, k, 1024, false)
+        );
+    }
 
     // For comparison: what 0.9 sent on every bundle (ML-DSA-65 everywhere,
     // full material always), from its own published sizes.

@@ -5,9 +5,10 @@ A node's identifier is the hash of its signed key history, so a receiver can
 tell **who sent a bundle from the bundle alone**: offline, with no lookup and
 no handshake, before any key bulletin has arrived.
 
-Research prototype, version 0.10.0. Post-quantum (ML-DSA-87 or ML-DSA-65,
+Research prototype, version 0.11.0. Post-quantum (ML-DSA-87 or ML-DSA-65,
 LM-OTS, ML-KEM-1024, feature `pq`), `no_std`, tested against a real bundle
-agent (uD3TN), with Tamarin models of its 0.9 security properties.
+agent (uD3TN), with a client for a second (dtn7-rs), and Tamarin models of
+its security properties.
 
 ## Quick start
 
@@ -19,7 +20,10 @@ cargo run --example overhead                  # bytes per bundle, computed from 
 cargo run --release --example refscenario     # CCSDS lunar and Mars reference scenarios
 cargo run --release --example refscenario -- all --sweep > sweep.csv   # sensitivity grid
 cargo build --lib --no-default-features --features pq --target thumbv7em-none-eabihf   # bare metal
+cargo run --release --example coverage -- --seeds 100   # synthetic plan, 95% confidence intervals
+cargo run --release --example footprint --features pq  # heap, stack, time per operation (host)
 UD3TN_DIR=~/ud3tn ./integrations/ud3tn/run-local.sh   # two real uD3TN nodes
+./integrations/dtn7/run-local.sh                       # two dtn7-rs nodes (not yet run, see its README)
 make formal                                   # Tamarin proofs, one lemma at a time
 ./scripts/run-all.sh                          # everything above, logged
 ```
@@ -99,6 +103,41 @@ receiver was still holding (forward secrecy).
 delayed bulletin about one node is not refused because newer news about
 another arrived first.
 
+**Bundle identity and duplicates.** Every bundle carries its BP7 identity
+(creation time, sequence number) and lifetime under the BIB. A receiver
+remembers the identities of bundles it accepted (`SeenCache`, bounded) and
+drops a copy before any signature work, and drops bundles past their
+lifetime. Only verified bundles enter the cache, so a forgery sent first
+cannot block the genuine one. The sequence counter belongs to the
+`Identity`; an application that restarts must persist it
+(`Identity::next_seq` / `set_next_seq`).
+
+**Delta material.** A sender that knows which key log a receiver holds can
+send only the events it lacks (`send_plain_since`): 8.7 kB instead of 16.0
+kB for one rotation. The receiver rebuilds the log from what it holds and
+validates it as if the full material had come.
+
+**Per-link admission.** `Receiver::accept_on(link, ...)` charges unverified
+bytes to the link they came in on: held and pending budgets per link, and an
+optional token bucket (`LinkRate`). A flood of minted identifiers over one
+contact then fills that contact's share, not everyone's.
+
+**Duplicity reports.** A receiver that detects a forked key log queues the
+evidence (`take_duplicity_reports`) for its own collective, which can check
+it and revoke the identifier (`Authority::revoke_for_duplicity`, reason
+`Equivocation`).
+
+**Persistence.** `TrustStore::snapshot` and `Receiver::snapshot` write a
+versioned, hash-checked envelope; `restore` refuses anything malformed or of
+another kind. Snapshots hold no secrets: KEM decapsulation keys are passed
+back in on restore.
+
+**Routing.** `routing::ContactPlan` reads and writes ION contact plans
+(`a contact` / `a range`) and computes earliest-arrival routes (contact
+graph routing) with a per-node release function, so a route can wait at a
+hop until that hop can authorize the source. `wait_bound` says how long
+waiting for a trusted hop costs against taking any hop now.
+
 ## Engineering
 
 - **`no_std` + `alloc`.** The library builds for bare-metal targets
@@ -125,34 +164,47 @@ another arrived first.
 - **Dependency-free AAP 2.0 client** for uD3TN (feature `ud3tn`), with a
   hand-written protobuf subset whose field numbers are checked against
   uD3TN's `aap2.proto` by `integrations/ud3tn/gen_fields.py`.
+- **Dependency-free HTTP client** for dtn7-rs's `dtnd` (feature `dtn7`),
+  with a minimal RFC 9171 reader for the bundles dtnd hands out.
 - **Typed errors** throughout. The library panics only on documented
   caller misuse (`Identity::rotate` past the 64-event cap, or reusing a key)
   and where the crypto backend cannot fail.
 - **CI:** rustfmt and clippy (`-D warnings`, with and without `std`), tests
-  with mock and real crypto, the `no_std` bare-metal build, the uD3TN client,
-  the minimum Rust version (1.88), `cargo deny`, and a cargo-fuzz smoke run.
+  with mock and real crypto, the `no_std` bare-metal build, the uD3TN and
+  dtn7 clients, the minimum Rust version (1.88), `cargo deny`, the LM-OTS
+  reference check, the footprint example, and a cargo-fuzz smoke run from a
+  seed corpus. GitLab CI runs the same jobs.
 
 ## Verification
 
-- **Tests.** 125 tests (`--features ud3tn`), 122 with `pq`: one regression
+- **Tests.** 171 tests (`--features "ud3tn dtn7"`), 159 with `pq`: one regression
   test per fixed flaw, arrival-order tests for every trust rule, decoder
   mutation tests including "accepted frames re-encode exactly", resource
   bounds, and end-to-end scenarios (rotation, compromise, forks, federation,
-  revocation, re-admission, compact bundles, confidentiality, epoch erasure).
+  revocation, re-admission, compact bundles, confidentiality, epoch erasure,
+  duplicates, per-link budgets, delta material, snapshots, routing).
   `tests/overhead.rs` pins `wire::bundle_overhead` to real ML-DSA-87 bundles.
 - **LM-OTS.** A known-answer test, cross-checked against an independent
   Python implementation of RFC 8554 (`integrations/lmots_ref.py`, run in CI).
-- **Fuzzing.** cargo-fuzz targets for every wire decoder, the AAP 2.0 reader
-  and a receiver driven by arbitrary frames (`fuzz/`).
+- **Fuzzing.** Ten cargo-fuzz targets: every wire decoder, the AAP 2.0 and
+  BP7 readers, snapshot restore, ION plans, and receivers driven by arbitrary
+  frames or by mutated valid bundles on fuzzer-chosen links, checking every
+  budget after every step. A seed corpus (`examples/fuzz_corpus.rs`) and an
+  overnight script (`scripts/fuzz-overnight.sh`). See
+  [`fuzz/README.md`](fuzz/README.md).
 - **Interop.** Two uD3TN nodes over MTCP, one scripted exchange (held
   bundles, promotion, decryption, an unvouched sender, revocation). See
-  [`integrations/ud3tn`](integrations/ud3tn/README.md).
+  [`integrations/ud3tn`](integrations/ud3tn/README.md). The same exchange
+  for dtn7-rs is written and passes against a stand-in, not yet against
+  dtnd: [`integrations/dtn7`](integrations/dtn7/README.md).
 - **Formal models.** Tamarin theories for binding, rotation, first-seen
   logs, authorization, rollback, promotion and confidentiality, each with a
-  negative control; all 37 lemmas give their expected result. They model
-  **0.9**: own-collective precedence, path-bound duplicity evidence and
-  one-time establishment keys are not modelled yet (see
-  [`formal/README.md`](formal/README.md)).
+  negative control; all 37 lemmas give their expected result for 0.9.
+  0.11 adds `evidence.spthy` (path-bound duplicity evidence, one-time
+  establishment keys) and `precedence.spthy` (own-collective precedence,
+  contested claims), each with a control that reproduces the 0.9 flaw.
+  **These two have not been run through Tamarin yet**; see
+  [`formal/README.md`](formal/README.md).
 
 ## Overhead (per bundle, 1 KiB payload)
 
@@ -161,13 +213,16 @@ Computed by encoding bundles of each shape (`wire::bundle_overhead`, run
 
 | shape | ML-DSA-87 suite | ML-DSA-65 suite |
 |---|---:|---:|
-| compact (log held): log reference + BIB | 4,742 | 3,424 |
-| full, no rotations | 12,042 | 8,766 |
-| full, 4 rotations | 19,984 | 16,068 |
+| compact (log held): log reference + BIB | 4,755 | 3,437 |
+| full, no rotations | 12,055 | 8,779 |
+| full, 4 rotations | 19,997 | 16,081 |
 | each further rotation carried | +1,337 | +1,337 |
+| delta, 1 new event (earlier log held) | 8,739 | 6,781 |
+| delta, 2 new events | 10,076 | 8,118 |
 | confidentiality (KEM ciphertext + tag) | +1,592 | +1,592 |
 
-Relative to the payload, ML-DSA-87, compact: 7.2% on a 64 KiB science
+The bundle identity (creation time, sequence number, lifetime) adds 13 B
+over 0.10. Relative to the payload, ML-DSA-87, compact: 7.3% on a 64 KiB science
 bundle, 4.6 times a 1 KiB telecommand. A full bundle is needed once per
 sender and receiver after each rotation; in the CCSDS Mars scenario that is
 73 kB in all against 362 GB of traffic.
@@ -194,22 +249,27 @@ during the window piles up at the source and has to drain through later
 passes. Every ADU pays the compact overhead of the chosen suite under every
 policy. (`contactplan` measures the window on a synthetic, periodic plan.)
 
-Five policies: **blind** (insecure floor), **bulletin-only** (an oracle that
+Six policies: **blind** (insecure floor), **bulletin-only** (an oracle that
 never wastes a send), **self-auth, any hop** (the sender hands data to any
 foreign next hop), **self-auth, agreed hop** (only once the sender's own
-trust store knows of the agreement), and **self-auth, prefer agreed** (an
+trust store knows of the agreement), **self-auth, prefer agreed** (an
 agreed hop whenever one is reachable within 24 hours, any other hop only
-when none is). The agreement lands on day 10. Mean latency to acceptance at
-the boundary for in-window blocks, actual contacts, ML-DSA-87:
+when none is), and **self-auth, prefer (plan)** (the same choice made by
+contact graph routing over the scenario's *planned* contacts, with each hop
+released when it can authorize the source). The agreement lands on day 10.
+The **oracle** column is a lower bound: earliest arrival over the actual
+contacts with the true authorization times and no link contention. Mean
+latency to acceptance at the boundary for in-window blocks, actual
+contacts, ML-DSA-87:
 
-| scenario, case | bulletin-only | any hop | agreed hop | prefer agreed |
-|---|---:|---:|---:|---:|
-| Mars, federation | 8.0 d | 5.1 d | 8.0 d | **5.1 d** |
-| Mars, cross-support, blue late | 7.8 d | 5.1 d | 7.8 d | **5.1 d** |
-| Mars, cross-support, orange late | 8.2 h | 5.5 d | 8.2 h | **8.2 h** |
-| Lunar, federation | 5.2 d | 5.1 d | 5.2 d | 5.1 d |
-| Lunar, cross-support, blue late | 4.8 d | 5.3 d | 4.8 d | 5.2 d |
-| Lunar, cross-support, orange late | 2.8 h | 4.7 d | 2.8 h | 3.8 h |
+| scenario, case | bulletin-only | any hop | agreed hop | prefer agreed | prefer (plan) | oracle |
+|---|---:|---:|---:|---:|---:|---:|
+| Mars, federation | 8.0 d | 5.1 d | 8.0 d | **5.1 d** | **5.1 d** | 5.0 d |
+| Mars, cross-support, blue late | 7.8 d | 5.1 d | 7.8 d | **5.1 d** | **5.1 d** | 3.2 d |
+| Mars, cross-support, orange late | 8.2 h | 5.5 d | 8.2 h | **8.2 h** | **8.2 h** | 8.1 h |
+| Lunar, federation | 5.2 d | 5.1 d | 5.2 d | 5.1 d | 5.1 d | 5.1 d |
+| Lunar, cross-support, blue late | 4.8 d | 5.3 d | 4.8 d | 5.2 d | 5.2 d | 4.5 d |
+| Lunar, cross-support, orange late | 2.8 h | 4.7 d | 2.8 h | 3.8 h | **2.8 h** | 2.8 h |
 
 What it shows:
 
@@ -218,6 +278,15 @@ What it shows:
   never more than 26 hours behind the better of bulletin-only and any-hop.
   Any-hop alone is up to 200 hours behind (it parks data at a late provider
   while an agreed one is in reach), bulletin-only up to 119 hours.
+- **Routing on the plan never hurts and sometimes helps.** Prefer (plan) is
+  never behind prefer agreed in the sweep and ahead in 16 of 240
+  configurations, by up to 2.5 hours; on the lunar orange-late case it
+  matches bulletin-only. Against the oracle, prefer agreed's mean regret is
+  2.7 hours on Mars federation (bulletin-only: 2.9 days).
+- **The largest gap to the bound is Mars with a late blue provider** (5.1 d
+  against 3.2 d, mean regret 47 hours). The oracle ignores contention,
+  and the Mars links carry tens of gigabytes of backlog, so how much of the
+  gap a better policy could close is open.
 - **The gain needs a tight plan and a late agreement.** On Mars it grows
   with both: agreement on day 3, +0.6 days; day 10, +2.8 days; day 15 at 115%
   load, +4.5 days. With agreement on day 1 there is nothing to gain. Under
@@ -248,7 +317,45 @@ On the synthetic plan of `contactplan` (the STINT 2026 slides), with real
 sizes: self-auth sends 0.7 MiB across the boundary against 6.2 MiB for
 bulletin-only on the dense plan, and 0.3 MiB against 1.0 MiB on the sparse
 one; latencies are unchanged (5.5 d against 6.8 d dense, 6.5 d against
-7.4 d sparse).
+7.4 d sparse). A custody-transfer baseline (bulletin-only with a custody
+timeout of one day, so a refused bundle is retried by the custodian instead
+of the source) has the same latency and saves only about 5% of the sends
+(1,070 against 1,124 dense, 167 against 172 sparse).
+
+`coverage` (the synthetic encounter model behind the slides' "115 bundles")
+over 100 seeds, mean with 95% confidence interval: 261.5 ± 3.1
+inter-collective encounters, 47.1 ± 1.0 pairs authorized only
+retroactively, a window of 23.1 ± 0.4 steps, and 103.7 ± 1.7 bundles
+promoted that bulletin-only discards (80 to 126). The default seed's 115 is
+above the mean.
+
+`refscenario --export-ion DIR` writes each scenario's actual and planned
+contacts as ION contact plans (`ionrc` syntax), for ION or for other tools.
+
+## New in 0.11
+
+- **Bundle identity, duplicates and expiry** (wire version 4): creation
+  time, sequence number and lifetime under the BIB; `SeenCache`; 13 B more
+  per bundle.
+- **Per-link admission budgets** and an optional token bucket per link.
+- **Duplicity reports** to the own collective, ending in an `Equivocation`
+  revocation.
+- **Delta material**: only the key-log events a receiver lacks.
+- **Snapshots** of `TrustStore` and `Receiver`.
+- **`routing`**: ION contact plans, earliest-arrival routing with release
+  times, wait bounds; used by `refscenario`'s plan policy, oracle and ION
+  export, and a custody baseline in `contactplan`.
+- **`coverage --seeds N`** with confidence intervals; **`footprint`** (heap,
+  stack and time per operation on the host, to size a board).
+- **Tamarin models** for the 0.10 fixes (not yet run), **four new fuzz
+  targets** plus `bp7_payload`, a seed corpus and an overnight script.
+- **dtn7-rs client** (feature `dtn7`), endpoint program and harness, not yet
+  run against dtnd.
+- `fips204` 0.5.1 (RUSTSEC-2026-0682).
+
+Correction to the 0.10 notes: they said GitLab CI mirrored GitHub's. It did
+not run `cargo deny`, the fuzz smoke run or the LM-OTS reference check; it
+does now.
 
 ## Notable fixes in 0.10
 
@@ -277,7 +384,7 @@ From an external review, each with a regression test:
   default, deterministic CBOR, LRU eviction through indexes, and key reuse
   refused anywhere in a log.
 
-The wire format is version 3; earlier versions are refused.
+The wire format is now version 4; earlier versions are refused.
 
 ## Limitations
 
@@ -287,26 +394,35 @@ The wire format is version 3; earlier versions are refused.
   LM-OTS, two signatures by one establishment key also let others forge
   further events at that position; that only happens once the identifier is
   already forked.
-- The BIB covers the suite, source identifier, key log, claimed name and
-  payload digest: no destination, creation time or sequence number. There is
-  no replay protection (DTN tolerates duplicates).
+- The BIB covers the suite, source identifier, bundle identity and
+  lifetime, key log, claimed name and payload digest, but not the
+  destination. Duplicates are refused for as long as the `SeenCache`
+  remembers them: the bundle's lifetime for a clocked source, at most
+  `max_lifetime` for a source without a clock, and fewer under a flood that
+  exceeds `max_seen`.
 - A flood of minted identifiers can evict the light watermarks and held
-  bundles of senders not yet vouched for (members are never evicted). The
-  bounds keep memory in check; they cannot tell an honest stranger from a
-  minted one.
+  bundles of senders not yet vouched for (members are never evicted).
+  Per-link budgets confine it to the links it arrives on; they cannot tell
+  an honest stranger from a minted one on the same link.
+- The sequence counter is the application's to persist. Snapshots do not
+  include it, nor any secret key.
 - A collective cannot distrust a single member of a peer collective except
   by revoking it itself; withdrawing the peering is the coarse lever.
 - Sending confidentially still needs the destination's KEM key from a
   bulletin.
-- On uD3TN the security blocks travel inside the payload, so forwarders
-  cannot check them; checking at every hop needs BPSec in the agent.
+- On uD3TN and dtn7-rs the security blocks travel inside the payload, so
+  forwarders cannot check them; checking at every hop needs BPSec in the
+  agent. The dtn7-rs path has not been run against dtnd.
 - Without `std`, ML-DSA signs deterministically (FIPS 204 permits it), which
   is more exposed to fault and side-channel attacks than hedged signing.
 - The AEAD is RustCrypto's `chacha20poly1305` (audited by NCC Group) and the
   hash RustCrypto's `sha2`. The FIPS 204/203 crates pass NIST vectors but are
   not independently audited. LM-OTS is in-crate, checked against an
   independent reference, and not audited.
-- The Tamarin models describe 0.9.
+- The Tamarin models verified so far describe 0.9; the 0.10 models are
+  written, not run.
+- `footprint` measures the host, not a microcontroller; it ranks operations
+  and sizes buffers, it does not replace a measurement on the board.
 
 ## License
 

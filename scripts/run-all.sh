@@ -53,8 +53,8 @@ else
   printf '%-34s %s\n' 08-nostd-thumbv7em-pq "SKIPPED (rustup target add thumbv7em-none-eabihf)" | tee -a "$summary"
 fi
 
-# uD3TN AAP 2.0 client against an in-process stand-in (no uD3TN needed).
-run 09-tests-ud3tn         $CARGO test --all-targets --features ud3tn
+# uD3TN AAP 2.0 and dtnd HTTP clients against in-process stand-ins.
+run 09-tests-ud3tn-dtn7    $CARGO test --all-targets --features "ud3tn dtn7"
 # Against two real uD3TN nodes, when a built checkout is given.
 if [ -n "${UD3TN_DIR:-}" ]; then
   run 40-ud3tn-mock          ./integrations/ud3tn/run-local.sh
@@ -63,21 +63,31 @@ else
   printf '%-34s %s\n' 40-ud3tn "SKIPPED (set UD3TN_DIR, see integrations/ud3tn/README.md)" | tee -a "$summary"
 fi
 
+# Against two real dtn7-rs nodes, when dtnd is installed.
+if command -v dtnd >/dev/null 2>&1; then
+  run 42-dtn7-mock           ./integrations/dtn7/run-local.sh
+  run 43-dtn7-pq             env PQ=1 ./integrations/dtn7/run-local.sh
+else
+  printf '%-34s %s\n' 42-dtn7 "SKIPPED (no dtnd, see integrations/dtn7/README.md)" | tee -a "$summary"
+fi
+
 if [ "${1:-}" = quick ]; then
   echo; echo "logs: $out"; exit 0
 fi
 
 # --- hygiene (informational; warnings here are not failures of the work) -----
-run 04-clippy              $CARGO clippy --all-targets --features "pq ud3tn" -- -D warnings
+run 04-clippy              $CARGO clippy --all-targets --features "pq ud3tn dtn7" -- -D warnings
 run 05-fmt-check           $CARGO fmt --all --check
 
 # --- walkthrough and sizes ---------------------------------------------------
 run 10-demo                $CARGO run --example demo
 run 11-overhead            $CARGO run --example overhead
 run 12-bench-pq            $CARGO run --release --example bench --features pq
+run 13-footprint-pq        $CARGO run --release --example footprint --features pq
 
 # --- synthetic contact plans (STINT slides) ----------------------------------
 run 20-coverage            $CARGO run --release --example coverage
+run 23-coverage-100-seeds  $CARGO run --release --example coverage -- --seeds 100
 run 21-contactplan-lunar   $CARGO run --release --example contactplan -- lunar
 run 22-contactplan-mars    $CARGO run --release --example contactplan -- mars
 
@@ -91,6 +101,7 @@ run 34-ref-peer-day-3      $R --peer-day 3
 run 35-ref-peer-day-5      $R --peer-day 5
 run 36-ref-peer-day-20     $R --peer-day 20
 run 37-ref-sample-10min    $R --sample-min 10
+run 38-ref-export-ion      $R --export-ion "$out/ion"
 
 # --- summary -----------------------------------------------------------------
 {

@@ -25,7 +25,7 @@ ordinary application over AAP 2.0.
 
 ## Verified
 
-Run against uD3TN (cloned 2026-11-07) on two local nodes over MTCP, with mock
+With 0.10: run against uD3TN (cloned 2026-11-07) on two local nodes over MTCP, with mock
 crypto and with ML-DSA-87 / LM-OTS / ML-KEM-1024: identical results, the expected
 summary line on both. `gen_fields.py --check` confirmed all 21 protobuf
 constants against uD3TN's `aap2.proto`, and uD3TN accepts registration with
@@ -37,6 +37,12 @@ Payload sizes on the wire with the post-quantum suite (no rotations):
 |---|---|
 | plain bundle, 27 B message | 8,692 |
 | confidential bundle, 9 B message | 10,279 |
+
+0.11 adds bundle identities and duplicate detection, and `ud3tn_node` now
+stamps a creation time and sequence start (without that, its later `send`
+runs would be refused as duplicates). The same exchange passes through the
+dtn7 build of this program against a stand-in; rerun `run-local.sh` here to
+confirm it against uD3TN. The payload sizes above grow by about 15 B.
 
 Both nodes ran on one host. Separate hosts, other convergence layers, larger
 topologies (nse2) and interop with another BPv7 agent are not tested.
