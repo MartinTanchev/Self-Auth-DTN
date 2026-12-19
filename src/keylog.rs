@@ -388,6 +388,17 @@ pub struct Identity<S: SignatureScheme> {
     /// The next bundle sequence number. In BP7 the sequence belongs to the
     /// source node, not to one sender object, so it lives here.
     next_seq: core::cell::Cell<u64>,
+    /// Optional sequence lease ([`Identity::set_seq_lease`]).
+    lease: core::cell::RefCell<Option<SeqLease>>,
+}
+
+/// A sequence lease: numbers are handed out only below `end`, and `end` is
+/// moved (and persisted through the callback) before any number at or past
+/// it is used.
+struct SeqLease {
+    block: u64,
+    end: u64,
+    persist: Box<dyn FnMut(u64) + Send>,
 }
 
 impl<S: SignatureScheme> Identity<S> {
@@ -429,6 +440,7 @@ impl<S: SignatureScheme> Identity<S> {
             head: node_id,
             used: vec![c0, c1],
             next_seq: core::cell::Cell::new(0),
+            lease: core::cell::RefCell::new(None),
         }
     }
 
@@ -472,8 +484,45 @@ impl<S: SignatureScheme> Identity<S> {
     /// restore it with [`Identity::set_next_seq`] across restarts.
     pub fn take_seq(&self) -> u64 {
         let s = self.next_seq.get();
+        if let Some(lease) = self.lease.borrow_mut().as_mut() {
+            if s >= lease.end {
+                // Persist the new boundary before handing out a number past
+                // the old one: after a crash the node resumes at a boundary
+                // it has never used.
+                lease.end = s.saturating_add(lease.block);
+                (lease.persist)(lease.end);
+            }
+        }
         self.next_seq.set(s.wrapping_add(1));
         s
+    }
+
+    /// Lease sequence numbers in blocks of `block`. Every time the counter
+    /// reaches the end of the current lease, `persist` is called with the
+    /// new end *before* the number is used; store it durably. After a
+    /// restart, call [`Identity::resume_seq`] with the last value stored.
+    /// One write per `block` bundles, and no bundle identity is ever reused,
+    /// even if the node crashes between sends.
+    ///
+    /// The first call to `take_seq` after this persists `next_seq + block`.
+    pub fn set_seq_lease(&self, block: u64, persist: impl FnMut(u64) + Send + 'static) {
+        assert!(block > 0, "a sequence lease needs a positive block size");
+        *self.lease.borrow_mut() = Some(SeqLease {
+            block,
+            end: self.next_seq.get(),
+            persist: Box::new(persist),
+        });
+    }
+
+    /// Resume after a restart from the last lease end that was persisted:
+    /// numbers below it may have been used, so the counter starts there (or
+    /// stays where it is, if it is already past it).
+    pub fn resume_seq(&self, persisted_lease_end: u64) {
+        let n = self.next_seq.get().max(persisted_lease_end);
+        self.next_seq.set(n);
+        if let Some(lease) = self.lease.borrow_mut().as_mut() {
+            lease.end = lease.end.max(n);
+        }
     }
 
     /// The sequence number the next bundle will get.
