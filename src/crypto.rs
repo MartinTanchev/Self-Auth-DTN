@@ -272,9 +272,11 @@ macro_rules! ml_dsa_backend {
                 // Without `std`: the FIPS 204 deterministic mode (rnd = 0^32),
                 // which the standard permits. Hedged is preferred where an RNG
                 // exists because it blunts fault and side-channel attacks.
-                #[cfg(feature = "std")]
+                // `test-vectors` forces the deterministic mode for
+                // reproducible vectors; never in a deployment.
+                #[cfg(all(feature = "std", not(feature = "test-vectors")))]
                 let sig = secret.try_sign(message, ctx);
-                #[cfg(not(feature = "std"))]
+                #[cfg(any(not(feature = "std"), feature = "test-vectors"))]
                 let sig = secret.try_sign_with_seed(&[0u8; 32], message, ctx);
                 sig.expect("ml-dsa sign failed").to_vec()
             }
@@ -361,7 +363,7 @@ impl SignatureScheme for FnDsa1024 {
         let mut sk = fn_dsa::SigningKey1024::decode(secret).expect("fn-dsa signing key");
         let mut sig = vec![0u8; Self::SIG_LEN];
         let dc = fn_dsa::DomainContext(ctx);
-        #[cfg(feature = "std")]
+        #[cfg(all(feature = "std", not(feature = "test-vectors")))]
         let done = sk.sign(
             &mut rand_core::OsRng,
             &dc,
@@ -369,7 +371,7 @@ impl SignatureScheme for FnDsa1024 {
             message,
             &mut sig,
         );
-        #[cfg(not(feature = "std"))]
+        #[cfg(any(not(feature = "std"), feature = "test-vectors"))]
         let done = {
             let d =
                 crate::hash::h_parts(&[b"self-auth-dtn/fn-dsa/rnd", secret, &framed(ctx, message)]);

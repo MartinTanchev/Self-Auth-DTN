@@ -37,6 +37,12 @@ jobs:
         run: |
           cargo run -q --example fuzz_corpus -- target/cddl-corpus
           python3 scripts/cddl_check.py spec/self-auth-dtn.cddl --corpus target/cddl-corpus
+      - name: test vectors (reproducible, match spec/vectors and the CDDL)
+        run: |
+          cargo clippy --all-targets --features "test-vectors fndsa" -- -D warnings
+          cargo test --features "test-vectors fndsa" --test vectors
+          cargo run -q --example test_vectors --features "test-vectors fndsa" -- target/vectors
+          python3 scripts/cddl_check.py spec/self-auth-dtn.cddl --vectors target/vectors/*.json
       - name: examples
         run: |
           cargo run --example demo

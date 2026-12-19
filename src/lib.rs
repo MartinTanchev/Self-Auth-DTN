@@ -51,6 +51,8 @@ pub mod routing;
 pub mod trust;
 #[cfg(feature = "ud3tn")]
 pub mod ud3tn;
+#[cfg(feature = "test-vectors")]
+pub mod vectors;
 pub mod verify;
 pub mod wipe;
 pub mod wire;

@@ -42,6 +42,9 @@ test:
     - python3 integrations/lmots_ref.py
     - cargo run -q --example fuzz_corpus -- target/cddl-corpus
     - python3 scripts/cddl_check.py spec/self-auth-dtn.cddl --corpus target/cddl-corpus
+    - cargo test --features "test-vectors fndsa" --test vectors
+    - cargo run -q --example test_vectors --features "test-vectors fndsa" -- target/vectors
+    - python3 scripts/cddl_check.py spec/self-auth-dtn.cddl --vectors target/vectors/*.json
 
 build-production:
   stage: test

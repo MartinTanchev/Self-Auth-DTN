@@ -46,6 +46,11 @@ pq = ["dep:fips204", "dep:fips203"]
 # standard is not final and keys from `fn-dsa` 0.4 may not interoperate
 # with it; see README, "FN-DSA". Pairs with `pq` for ML-KEM.
 fndsa = ["dep:fn-dsa"]
+# Deterministic test vectors (src/vectors.rs, examples/test_vectors.rs).
+# NEVER in a deployment: it makes every ML-DSA and FN-DSA signature
+# deterministic (FIPS 204 permits it; hedged signing resists fault and
+# side-channel attacks better).
+test-vectors = ["pq", "std"]
 
 [dependencies]
 # AEAD: RustCrypto's ChaCha20-Poly1305, independently audited (NCC Group).
@@ -99,6 +104,11 @@ required-features = ["ud3tn"]
 name = "dtn7_node"
 path = "examples/dtn7_node.rs"
 required-features = ["dtn7"]
+
+[[example]]
+name = "test_vectors"
+path = "examples/test_vectors.rs"
+required-features = ["test-vectors"]
 
 [[example]]
 name = "refscenario"

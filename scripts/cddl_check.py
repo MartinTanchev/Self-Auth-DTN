@@ -3,6 +3,7 @@
 
     scripts/cddl_check.py spec/self-auth-dtn.cddl bundle-adu FILE...
     scripts/cddl_check.py spec/self-auth-dtn.cddl --corpus DIR
+    scripts/cddl_check.py spec/self-auth-dtn.cddl --vectors spec/vectors/*.json
 
 With --corpus, DIR is a fuzz corpus as `cargo run --example fuzz_corpus`
 writes it: each target directory whose inputs are single wire items is
@@ -16,6 +17,7 @@ choices (//) spliced into arrays; and the controls .size, .cbor, .cborseq.
 Anything else in the spec is reported as unsupported rather than ignored.
 """
 
+import json
 import os
 import re
 import sys
@@ -345,20 +347,27 @@ def main(argv):
     if argv[2] == "--corpus":
         root = argv[3]
         jobs = [
-            (CORPUS[d], os.path.join(root, d, f))
+            (CORPUS[d], os.path.join(root, d, f), None)
             for d in sorted(os.listdir(root))
             if d in CORPUS
             for f in sorted(os.listdir(os.path.join(root, d)))
             if f.startswith("seed-")
         ]
+    elif argv[2] == "--vectors":
+        jobs = []
+        for path in argv[3:]:
+            doc = json.load(open(path))
+            for v in doc["vectors"]:
+                jobs.append((v["rule"], "%s:%s" % (path, v["name"]), bytes.fromhex(v["cbor"])))
     else:
-        jobs = [(argv[2], f) for f in argv[3:]]
-    if argv[2] != "--corpus" and argv[2] not in rules:
-        print("no rule %s" % argv[2])
-        return 2
+        if argv[2] not in rules:
+            print("no rule %s" % argv[2])
+            return 2
+        jobs = [(argv[2], f, None) for f in argv[3:]]
     bad = 0
-    for rule, path in jobs:
-        data = open(path, "rb").read()
+    for rule, path, data in jobs:
+        if data is None:
+            data = open(path, "rb").read()
         try:
             ok = checker.match(cbor_one(data), ("ref", rule))
         except CborError as e:
