@@ -106,6 +106,9 @@
 //!            --sample-min M (60)  --late orange|blue (orange)  --dir PATH
 //!            --suite 87|65|fn (87; fn = FN-DSA-1024)  --load X (1.0)  --patience H (24)  --sweep
 //!            --join-day J (0: day the scored sources' memberships are issued)
+//!            --bulletin-share S (1: share of a contact's rate bulletins get)
+//!            --revoke-day R (12: day one source is revoked, for the
+//!            revocation-propagation report)
 //!            --drop F (0: fraction of actual cross-collective contacts that
 //!            never come; the plan still lists them)  --export-ion DIR
 
@@ -671,7 +674,16 @@ fn load(root: &Path, spec: &Spec, contacts_file: &str) -> Result<Scenario, Strin
 // Bulletin flooding: earliest arrival over the time-varying contact graph.
 // ---------------------------------------------------------------------------
 
-fn flood(sc: &Scenario, out: &[Vec<usize>], sources: &[(usize, f64)]) -> Vec<f64> {
+/// Earliest arrival of a bulletin of `bytes` at every node, flooded over
+/// the contacts from `sources` (node, time). Each hop transmits it at
+/// `share` of the contact's rate and must finish within the contact.
+fn flood(
+    sc: &Scenario,
+    out: &[Vec<usize>],
+    sources: &[(usize, f64)],
+    bytes: f64,
+    share: f64,
+) -> Vec<f64> {
     let key = |t: f64| (t * 1000.0).round() as u64;
     let mut arr = vec![f64::INFINITY; sc.nodes.len()];
     let mut heap = BinaryHeap::new();
@@ -688,7 +700,11 @@ fn flood(sc: &Scenario, out: &[Vec<usize>], sources: &[(usize, f64)]) -> Vec<f64
             if t >= c.end {
                 continue;
             }
-            let a = t.max(c.start) + c.delay;
+            let done = t.max(c.start) + bytes * 8.0 / (c.rate * share);
+            if done > c.end {
+                continue;
+            }
+            let a = done + c.delay;
             if a < arr[c.to] && a < sc.horizon {
                 arr[c.to] = a;
                 heap.push(Reverse((key(a), c.to)));
@@ -1273,6 +1289,11 @@ struct Opts {
     /// `prefer agreed`: how long (hours) a source waits for an agreed hop
     /// before using another.
     patience: f64,
+    /// Share of a contact's rate a bulletin gets (`--bulletin-share`; 1 =
+    /// sent at full rate, ahead of data).
+    bulletin_share: f64,
+    /// Day a revocation of one scored source is issued (`--revoke-day`).
+    revoke_day: f64,
     /// Day the scored sources' membership bulletins are issued (`--join-day`;
     /// 0 = provisioned before deployment): nodes that join late.
     join_day: f64,
@@ -1472,7 +1493,26 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
     }
 
     // ---- flood, then replay arrivals into each node's trust store ------------
-    let arrivals: Vec<Vec<f64>> = inject.iter().map(|src| flood(sc, &out, src)).collect();
+    // Bulletins are traffic too: each is sent at its real size for the
+    // suite (root signature, ML-KEM key in memberships) at the share of the
+    // link rate --bulletin-share gives it (1 = full priority).
+    let bulletin_bytes = |b: &Bulletin| -> f64 {
+        let base = encode_bulletin(b).len() - b.signature.len() + o.suite.op_sig;
+        (match &b.body {
+            BulletinBody::Membership { kem_public_key, .. } => {
+                base - kem_public_key.len() + self_auth_dtn::crypto::sizes::ML_KEM_1024_PK + 2
+            }
+            BulletinBody::Peering { peer_root_key, .. } => {
+                base - peer_root_key.len() + o.suite.op_pk + 2
+            }
+            BulletinBody::Revocation { .. } => base,
+        }) as f64
+    };
+    let arrivals: Vec<Vec<f64>> = inject
+        .iter()
+        .zip(&bulletins)
+        .map(|(src, b)| flood(sc, &out, src, bulletin_bytes(b), o.bulletin_share))
+        .collect();
     let sources: Vec<usize> = (0..n).filter(|&s| boundary_src[s]).collect();
     // auth_at[(r, s)]: first time r can authorize s.
     // known_at[(s, k)]: first time s's own trust store lists collective k as
@@ -1834,6 +1874,82 @@ fn run(spec: &Spec, sc: &Scenario, case: Case, o: &Opts) -> Vec<Summary> {
             }
             *accepted.entry((r, s)).or_default() += 1;
         }
+    }
+
+    // ---- revocation propagation ------------------------------------------------
+    // Each scored source in turn is revoked (key compromise, effective at
+    // once) on --revoke-day by its collective's issuers, the bulletin
+    // flooded at its real size. A boundary hop that took the source's
+    // bundles under any-hop keeps accepting them as from a member until the
+    // revocation reaches it: the exposure window.
+    {
+        let issued = o.revoke_day * DAY;
+        say!(
+            o,
+            "revocation issued day {:.1}: time to reach each hop that took the source's bundles, and blocks accepted as authorized in between",
+            o.revoke_day
+        );
+        say!(
+            o,
+            "  {:<8} {:>6} {:>10} {:>10} {:>8}",
+            "source",
+            "hops",
+            "slowest",
+            "mean",
+            "exposed"
+        );
+        for &victim in &sources {
+            let rev = auth[org_of(victim)].revoke_effective(
+                &ids[victim],
+                RevocationReason::KeyCompromise,
+                issued as u64,
+            );
+            let rev_at = flood(
+                sc,
+                &out,
+                &issuers_of(org_of(victim))
+                    .iter()
+                    .map(|&h| (h, issued))
+                    .collect::<Vec<_>>(),
+                bulletin_bytes(&rev),
+                o.bulletin_share,
+            );
+            let mut hops: Vec<usize> = (0..jobs.len())
+                .filter(|&j| jobs[j].src == victim)
+                .filter_map(|j| hop[&Policy::SelfAuthAny][j].map(|h| h.0))
+                .collect();
+            hops.sort_unstable();
+            hops.dedup();
+            if hops.is_empty() {
+                continue;
+            }
+            let reach: Vec<f64> = hops.iter().map(|&r| rev_at[r] - issued).collect();
+            let exposed = (0..jobs.len())
+                .filter(|&j| jobs[j].src == victim)
+                .filter(|&j| match hop[&Policy::SelfAuthAny][j] {
+                    Some((r, a)) => a >= issued && a < rev_at[r] && auth_time(r, victim) <= a,
+                    None => false,
+                })
+                .count();
+            let slowest = reach.iter().cloned().fold(0.0f64, f64::max);
+            let show = |h: f64| {
+                if h.is_finite() {
+                    fmt_dur(h / HOUR)
+                } else {
+                    "never".to_string()
+                }
+            };
+            say!(
+                o,
+                "  {:<8} {:>6} {:>10} {:>10} {:>8}",
+                sc.nodes[victim].label,
+                hops.len(),
+                show(slowest),
+                show(reach.iter().sum::<f64>() / reach.len() as f64),
+                exposed
+            );
+        }
+        say!(o);
     }
 
     // ---- windows per (receiver, sender) ----------------------------------------
@@ -2267,7 +2383,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: refscenario [lunar|mars|all] [--case federation|cross-support|all] [--peer-day D] \
          [--contacts actual|planned] [--sample-min M] [--late orange|blue] [--dir PATH] \
-         [--suite 87|65|fn] [--load X] [--patience H] [--join-day J] [--drop F] [--sweep] [--export-ion DIR]"
+         [--suite 87|65|fn] [--load X] [--patience H] [--join-day J] [--bulletin-share S] [--revoke-day R] [--drop F] [--sweep] [--export-ion DIR]"
     );
     std::process::exit(2)
 }
@@ -2285,6 +2401,8 @@ fn main() {
         load: 1.0,
         patience: 24.0,
         join_day: 0.0,
+        bulletin_share: 1.0,
+        revoke_day: 12.0,
         drop: 0.0,
         quiet: false,
     };
@@ -2339,6 +2457,17 @@ fn main() {
             }
             "--patience" => {
                 opts.patience = num(i);
+                i += 1;
+            }
+            "--bulletin-share" => {
+                opts.bulletin_share = num(i);
+                if !(opts.bulletin_share > 0.0 && opts.bulletin_share <= 1.0) {
+                    usage();
+                }
+                i += 1;
+            }
+            "--revoke-day" => {
+                opts.revoke_day = num(i);
                 i += 1;
             }
             "--join-day" => {
@@ -2448,6 +2577,8 @@ fn run_sweep(dir: &Path, specs: &[&Spec], cases: &[Case], contacts_file: &str, b
                                 patience: base.patience,
                                 drop: base.drop,
                                 join_day: base.join_day,
+                                bulletin_share: base.bulletin_share,
+                                revoke_day: base.revoke_day,
                                 quiet: true,
                             };
                             for s in run(spec, &sc, case, &o) {

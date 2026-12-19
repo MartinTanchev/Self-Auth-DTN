@@ -105,6 +105,7 @@ run 37-ref-sample-10min    $R --sample-min 10
 run 38-ref-export-ion      $R --export-ion "$out/ion"
 run 39-ref-drop-40         $R --drop 0.4
 run 40-ref-join-day-15     $R --join-day 15
+run 41-ref-bulletin-share  $R --bulletin-share 0.001
 
 # --- summary -----------------------------------------------------------------
 {
