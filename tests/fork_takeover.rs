@@ -59,6 +59,7 @@ fn bundle_with_log(
         bib: Bib {
             signature: Vec::new(),
         },
+        stapled: None,
     };
     b.bib.signature = Sig::sign(signer, ctx::BIB, &b.protected_bytes(SUITE_MOCK));
     b

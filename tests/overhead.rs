@@ -64,6 +64,24 @@ fn computed_overhead_matches_real_bundles() {
 }
 
 #[test]
+fn staple_overhead_matches_a_real_stapled_bundle() {
+    let id = Identity::<MlDsa87>::incept(&[1u8; 32], &[2u8; 32], b"");
+    let (ek, _) = MlKem1024::keygen(&[5u8; 32]);
+    let mut lab = Authority::<MlDsa87>::new("lab", &[6u8; 32]);
+    let mut s = Sender::new(&id, SourceName::SelfCertifying);
+    s.set_staple(Some(lab.announce_member(&id.node_id(), None, &ek)));
+    let stapled = s.send_plain(b"x");
+    let bare = Bundle {
+        stapled: None,
+        ..stapled.clone()
+    };
+    assert_eq!(
+        encode_bundle(&stapled, MlDsa87::SUITE).len() - encode_bundle(&bare, MlDsa87::SUITE).len(),
+        staple_overhead(&PQ_SIZES, ek.len(), "lab", false)
+    );
+}
+
+#[test]
 fn suite_sizes_match_the_backends() {
     assert_eq!(suite_sizes::<MlDsa87>(1568), PQ_SIZES);
 }

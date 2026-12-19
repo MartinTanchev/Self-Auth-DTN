@@ -129,7 +129,7 @@ impl BulletinBody {
 }
 
 /// A signed bulletin.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bulletin {
     /// Name of the issuing collective.
     pub issuer: String,

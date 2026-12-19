@@ -78,7 +78,7 @@ fn main() {
         .send_confidential::<Kem, _>(&trust, &dest.node_id(), b"secret", &mut rng)
         .unwrap();
 
-    let bundles: Vec<Vec<u8>> = [&full0, &delta, &compact, &full1, &sealed]
+    let mut bundles: Vec<Vec<u8>> = [&full0, &delta, &compact, &full1, &sealed]
         .iter()
         .map(|b| encode_bundle(b, SUITE_MOCK))
         .collect();
@@ -87,6 +87,14 @@ fn main() {
         encode_bulletin(&auth.announce_peer("peer", peer.root_public_key())),
         encode_bulletin(&auth.revoke_effective(&q.node_id(), RevocationReason::KeyCompromise, 10)),
     ];
+    // A bundle with its source's membership bulletin stapled (appended last,
+    // so the receiver seeds' indices stay as they were).
+    let mut stapler = Sender::new(&q, SourceName::SelfCertifying);
+    stapler.set_staple(Some(auth.announce_member(&q.node_id(), None, &dest_ek)));
+    bundles.push(encode_bundle(
+        &stapler.send_plain_with(b"stapled", true),
+        SUITE_MOCK,
+    ));
     let self_auth: Vec<Vec<u8>> = vec![
         encode_self_auth(full0.material.as_ref().unwrap(), SUITE_MOCK),
         encode_self_auth(full1.material.as_ref().unwrap(), SUITE_MOCK),

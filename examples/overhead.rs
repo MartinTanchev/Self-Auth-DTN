@@ -6,7 +6,8 @@
 
 use self_auth_dtn::crypto::sizes::*;
 use self_auth_dtn::wire::{
-    bundle_overhead, delta_overhead, SuiteSizes, FN1024_SIZES, PQ65_SIZES, PQ_SIZES,
+    bundle_overhead, delta_overhead, staple_overhead, SuiteSizes, FN1024_SIZES, PQ65_SIZES,
+    PQ_SIZES,
 };
 
 /// A classical baseline with the same framing: Ed25519 everywhere, X25519.
@@ -71,6 +72,20 @@ fn main() {
     let conf = o(&PQ_SIZES, 0, false, 1024, true) - o(&PQ_SIZES, 0, false, 1024, false);
     let conf_cl = o(&CLASSICAL, 0, false, 1024, true) - o(&CLASSICAL, 0, false, 1024, false);
     row("  confidentiality adds (KEM ct + tag)", conf, conf_cl);
+
+    println!(
+        "  {:<44} {:>8}",
+        "stapled membership bulletin (issuer \"lab\")",
+        format!(
+            "+{}",
+            staple_overhead(
+                &PQ_SIZES,
+                self_auth_dtn::crypto::sizes::ML_KEM_1024_PK,
+                "lab",
+                false
+            )
+        )
+    );
 
     println!("\n  overhead relative to payload, post-quantum suite");
     println!(

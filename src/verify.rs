@@ -149,6 +149,11 @@ pub struct Bundle {
     pub delta: Option<DeltaBlock>,
     pub payload: Payload,
     pub bib: Bib,
+    /// The source's own membership bulletin, stapled (or `None`). Not
+    /// covered by the BIB: it carries its collective's signature, and
+    /// stripping or swapping it only withholds information a receiver
+    /// could get from the bulletin flood anyway.
+    pub stapled: Option<crate::bulletin::Bulletin>,
 }
 
 impl Bundle {
@@ -357,6 +362,8 @@ pub struct Sender<'a, S: SignatureScheme> {
     schedule: MaterialSchedule,
     time: u64,
     lifetime: u64,
+    staple: Option<crate::bulletin::Bulletin>,
+    staple_always: bool,
 }
 
 impl<'a, S: SignatureScheme> Sender<'a, S> {
@@ -378,6 +385,8 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
             schedule,
             time: 0,
             lifetime: DEFAULT_LIFETIME,
+            staple: None,
+            staple_always: false,
         }
     }
 
@@ -386,6 +395,22 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
     /// prescribes for a source with no clock.
     pub fn set_time(&mut self, now: u64) {
         self.time = now;
+    }
+
+    /// Staple this node's own membership bulletin to the bundles that carry
+    /// identity material (full or delta), the ones a receiver meeting it for
+    /// the first time gets. A receiver that already trusts the issuing
+    /// collective (its own, or a peer) can then authorize the bundle on
+    /// arrival instead of waiting for the bulletin flood. `None` stops
+    /// stapling.
+    pub fn set_staple(&mut self, membership: Option<crate::bulletin::Bulletin>) {
+        self.staple = membership;
+    }
+
+    /// Staple to every bundle, compact ones included (costs the bulletin's
+    /// size on each).
+    pub fn set_staple_always(&mut self, always: bool) {
+        self.staple_always = always;
     }
 
     /// Lifetime of the next bundles, seconds ([`DEFAULT_LIFETIME`] unless set).
@@ -426,6 +451,7 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
     }
 
     fn finish_with(&self, payload: Payload, carried: Carried) -> Bundle {
+        let carries = !matches!(carried, Carried::Nothing);
         let (material, delta) = match carried {
             Carried::Nothing => (None, None),
             Carried::Full => (Some(self.id.material()), None),
@@ -446,7 +472,11 @@ impl<'a, S: SignatureScheme> Sender<'a, S> {
             bib: Bib {
                 signature: Vec::new(),
             },
+            stapled: None,
         };
+        if carries || self.staple_always {
+            bundle.stapled = self.staple.clone();
+        }
         let protected = bundle.protected_bytes(S::SUITE);
         bundle.bib.signature = self.id.sign_protected(&protected);
         bundle
@@ -1144,6 +1174,25 @@ impl<K: KemScheme> Receiver<K> {
             base.saturating_add(keep)
         });
         self.seen.insert(id, expires);
+
+        // A stapled membership bulletin about this source is applied like a
+        // bulletin from the flood (it carries its collective's signature),
+        // but only now that the binding holds, so a forged bundle costs no
+        // bulletin verification, and only while the source is not yet a
+        // member. Failures (unknown issuer, stale sequence) are ignored:
+        // the bundle is judged as if nothing were stapled.
+        if let Some(b) = &bundle.stapled {
+            let about_source = matches!(
+                &b.body,
+                crate::bulletin::BulletinBody::Membership { node_id: n, .. } if *n == node_id
+            );
+            if about_source && !self.trust.is_member(&node_id) {
+                let _ = match now {
+                    Some(t) => self.apply_bulletin_at::<S>(b, t),
+                    None => self.apply_bulletin::<S>(b),
+                };
+            }
+        }
 
         // Decrypt for the caller; hold (sealed) if not authorized.
         let payload = self.open_payload(&node_id, &bundle.payload);

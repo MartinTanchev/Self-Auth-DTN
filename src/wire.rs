@@ -212,7 +212,9 @@ pub fn encode_bcb(bcb: &Bcb) -> Vec<u8> {
 /// Encode a whole secured bundle for carriage as a bundle payload.
 pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
     let mut buf = Vec::new();
-    put_array(&mut buf, 15);
+    // 15 elements; a 16th (the stapled membership bulletin) only when one is
+    // stapled, so unstapled bundles cost nothing extra.
+    put_array(&mut buf, if bundle.stapled.is_some() { 16 } else { 15 });
     put_uint(&mut buf, ADU_BUNDLE);
     put_uint(&mut buf, WIRE_VERSION);
     put_uint(&mut buf, alg_suite);
@@ -257,6 +259,9 @@ pub fn encode_bundle(bundle: &Bundle, alg_suite: u64) -> Vec<u8> {
         }
     }
     put_bstr(&mut buf, &bundle.bib.signature);
+    if let Some(b) = &bundle.stapled {
+        put_bstr(&mut buf, &encode_bulletin(b));
+    }
     buf
 }
 
@@ -482,8 +487,42 @@ fn shaped_overhead(
         bib: Bib {
             signature: z(sizes.op_sig),
         },
+        stapled: None,
     };
     encode_bundle(&bundle, sizes.suite).len() - payload_len
+}
+
+/// Bytes a stapled membership bulletin adds to a bundle: a bulletin from a
+/// collective named `issuer` (root signature of the suite's size) carrying
+/// a KEM encapsulation key of `kem_pk_len` bytes, with an ipn number when
+/// `ipn` is set.
+pub fn staple_overhead(sizes: &SuiteSizes, kem_pk_len: usize, issuer: &str, ipn: bool) -> usize {
+    let b = Bulletin {
+        issuer: issuer.into(),
+        seq: 1,
+        expires_at: 0,
+        body: BulletinBody::Membership {
+            node_id: [0xA5; crate::hash::DIGEST_LEN],
+            ipn: ipn.then_some(268_484_801),
+            kem_public_key: alloc::vec![0xA5; kem_pk_len],
+            kem_epoch: 0,
+        },
+        signature: alloc::vec![0xA5; sizes.op_sig],
+    };
+    let enc = encode_bulletin(&b).len();
+    // The bstr header around it, plus the array head growing from 15 to 16
+    // (both single bytes).
+    enc + bstr_head_len(enc)
+}
+
+fn bstr_head_len(n: usize) -> usize {
+    match n {
+        0..=23 => 1,
+        24..=0xff => 2,
+        0x100..=0xffff => 3,
+        0x1_0000..=0xffff_ffff => 5,
+        _ => 9,
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -782,7 +821,8 @@ pub fn decode_duplicity(bytes: &[u8]) -> Result<(u64, DuplicityEvidence), WireEr
 /// BIB check also binds the suite.
 pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
     let mut c = Cur { d: bytes, p: 0 };
-    if c.array()? != 15 || c.uint()? != ADU_BUNDLE {
+    let n = c.array()?;
+    if !(n == 15 || n == 16) || c.uint()? != ADU_BUNDLE {
         return Err(WireError::Malformed);
     }
     if c.uint()? != WIRE_VERSION {
@@ -852,6 +892,15 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
         _ => return Err(WireError::Malformed),
     };
     let signature = c.bstr()?;
+    let stapled = if n == 16 {
+        let b = decode_bulletin(c.string(2)?)?;
+        if !matches!(b.body, BulletinBody::Membership { .. }) {
+            return Err(WireError::Malformed);
+        }
+        Some(b)
+    } else {
+        None
+    };
     c.done()?;
     Ok((
         alg_suite,
@@ -865,6 +914,7 @@ pub fn decode_bundle(bytes: &[u8]) -> Result<(u64, Bundle), WireError> {
             delta,
             payload,
             bib: Bib { signature },
+            stapled,
         },
     ))
 }
