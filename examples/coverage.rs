@@ -3,7 +3,13 @@
 //! Reports, per inter-collective encounter, how often binding was
 //! available before authorization and by how much.
 //!
+//! One run is the mechanism on one random contact sequence. `--seeds N`
+//! repeats it over N seeds and reports each figure as a mean with a 95%
+//! confidence interval (Student's t), so a slide can quote the spread, not
+//! one draw.
+//!
 //! Run with:  cargo run --release --example coverage
+//!            cargo run --release --example coverage -- --seeds 100
 
 // Node-indexed loops read closer to the graph notation than iterators here.
 #![allow(clippy::needless_range_loop)]
@@ -12,6 +18,33 @@ use self_auth_dtn::prelude::*;
 use std::collections::{HashMap, HashSet};
 
 type Sig = MockSig;
+
+/// The default run's seed: the one the slide's figure was drawn from.
+const DEFAULT_SEED: u64 = 0x5eed;
+
+macro_rules! say {
+    ($q:expr) => {
+        if !$q {
+            println!()
+        }
+    };
+    ($q:expr, $($a:tt)*) => {
+        if !$q {
+            println!($($a)*)
+        }
+    };
+}
+
+/// What one run measures.
+struct Outcome {
+    encounters: usize,
+    verified: usize,
+    met: usize,
+    authorized: usize,
+    retro: usize,
+    mean_window: f64,
+    windowed_bundles: usize,
+}
 
 // ---------------------------------------------------------------------------
 // Deterministic RNG (LCG), so runs are reproducible without a rand dependency.
@@ -112,7 +145,7 @@ fn bar(frac: f64, width: usize) -> String {
     s
 }
 
-fn main() {
+fn simulate(seed: u64, quiet: bool) -> Outcome {
     // ---- parameters -------------------------------------------------------
     const N_PER: usize = 6; // nodes per collective
     const STEPS: usize = 120; // simulated time steps
@@ -121,7 +154,7 @@ fn main() {
     const SAMPLE_EVERY: usize = 6; // chart sampling interval
 
     let n_total = 2 * N_PER;
-    let mut rng = Rng::new(0x5eed);
+    let mut rng = Rng::new(seed);
 
     // ---- collectives and nodes -------------------------------------------
     let mut agency_a = Authority::<Sig>::new("agency-a", &[10u8; 32]);
@@ -164,16 +197,29 @@ fn main() {
 
     let total_ordered_pairs = 2 * N_PER * N_PER;
 
-    println!("contact-graph simulation");
-    println!(
+    say!(quiet, "contact-graph simulation");
+    say!(
+        quiet,
         "{} nodes in 2 collectives, {} steps, {} contacts/step, peering agreed at t={}",
-        n_total, STEPS, CONTACTS_PER_STEP, T_PEER
+        n_total,
+        STEPS,
+        CONTACTS_PER_STEP,
+        T_PEER
     );
-    println!();
-    println!("legend: 'met'  = inter-collective (receiver, sender) pairs that have met");
-    println!("        'auth' = pairs the receiver can authorize (peering + membership held)");
-    println!();
-    println!("  t    met   [fraction of all pairs]        auth  [fraction of all pairs]");
+    say!(quiet);
+    say!(
+        quiet,
+        "legend: 'met'  = inter-collective (receiver, sender) pairs that have met"
+    );
+    say!(
+        quiet,
+        "        'auth' = pairs the receiver can authorize (peering + membership held)"
+    );
+    say!(quiet);
+    say!(
+        quiet,
+        "  t    met   [fraction of all pairs]        auth  [fraction of all pairs]"
+    );
 
     // ---- simulation loop ---------------------------------------------------
     for t in 0..STEPS {
@@ -244,7 +290,8 @@ fn main() {
         } else {
             ""
         };
-        println!(
+        say!(
+            quiet,
             "{:>4}   {} {:>5.1}%   {} {:>5.1}%{}",
             t,
             bar(*met, 20),
@@ -281,35 +328,43 @@ fn main() {
         .map(|(_, &n)| n)
         .sum();
 
-    println!();
-    println!("summary");
-    println!(
+    say!(quiet);
+    say!(quiet, "summary");
+    say!(
+        quiet,
         "  inter-collective encounters ....................... {}",
         encounters
     );
-    println!(
+    say!(
+        quiet,
         "  bindings verified offline at those encounters ..... {} (100%)",
         bindings_verified
     );
-    println!(
+    say!(
+        quiet,
         "  ordered pairs that met ............................ {} of {}",
-        met, total_ordered_pairs
+        met,
+        total_ordered_pairs
     );
-    println!(
+    say!(
+        quiet,
         "  pairs authorizable by end of run .................. {} ({:.0}% of met)",
         authorized,
         100.0 * authorized as f64 / met.max(1) as f64
     );
-    println!(
+    say!(
+        quiet,
         "  of which authorized only retroactively ............ {} (avg window {:.1} steps)",
         retro.len(),
         avg_window
     );
-    println!(
+    say!(
+        quiet,
         "  of which authorizable already at first contact .... {}",
         immediate
     );
-    println!(
+    say!(
+        quiet,
         "  bundles exchanged inside windows, later authorized  {}",
         windowed_bundles
     );
@@ -334,36 +389,135 @@ fn main() {
     let un_retro_both = unordered.values().filter(|e| e.1 == 2).count();
     let un_retro_any = unordered.values().filter(|e| e.1 >= 1).count();
     let un_imm_both = unordered.values().filter(|e| e.0 == 2 && e.1 == 0).count();
-    println!();
-    println!("unordered view: {} cross-collective pairs", N_PER * N_PER);
-    println!(
+    say!(quiet);
+    say!(
+        quiet,
+        "unordered view: {} cross-collective pairs",
+        N_PER * N_PER
+    );
+    say!(
+        quiet,
         "  pairs that met ................................... {}",
         un_met
     );
-    println!(
+    say!(
+        quiet,
         "  authorized only retroactively, in both directions  {}",
         un_retro_both
     );
-    println!(
+    say!(
+        quiet,
         "  authorized only retroactively, in at least one ... {}",
         un_retro_any
     );
-    println!(
+    say!(
+        quiet,
         "  authorizable at first contact, both directions ... {}",
         un_imm_both
     );
 
-    println!();
-    println!("reading the result");
-    println!("  Binding held at every single encounter, including every one that");
-    println!("  happened before the collectives had even agreed to peer. Those");
-    println!(
+    say!(quiet);
+    say!(quiet, "reading the result");
+    say!(
+        quiet,
+        "  Binding held at every single encounter, including every one that"
+    );
+    say!(
+        quiet,
+        "  happened before the collectives had even agreed to peer. Those"
+    );
+    say!(
+        quiet,
         "  encounters produced {} bundles that a bulletin-only design",
         windowed_bundles
     );
-    println!("  would have had no basis to accept, and that this design accumulated");
-    println!("  under proven identifiers and authorized retroactively once the");
-    println!("  peering and membership bulletins flooded far enough. The gap between");
-    println!("  the two curves above is the window; self-auth is what makes the");
-    println!("  traffic inside it usable.");
+    say!(
+        quiet,
+        "  would have had no basis to accept, and that this design accumulated"
+    );
+    say!(
+        quiet,
+        "  under proven identifiers and authorized retroactively once the"
+    );
+    say!(
+        quiet,
+        "  peering and membership bulletins flooded far enough. The gap between"
+    );
+    say!(
+        quiet,
+        "  the two curves above is the window; self-auth is what makes the"
+    );
+    say!(quiet, "  traffic inside it usable.");
+    Outcome {
+        encounters,
+        verified: bindings_verified,
+        met,
+        authorized,
+        retro: retro.len(),
+        mean_window: avg_window,
+        windowed_bundles,
+    }
+}
+
+/// Mean and 95% confidence half-width (Student's t) of `v`.
+fn mean_ci(v: &[f64]) -> (f64, f64) {
+    let n = v.len() as f64;
+    let mean = v.iter().sum::<f64>() / n;
+    if v.len() < 2 {
+        return (mean, 0.0);
+    }
+    let var = v.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (n - 1.0);
+    // Two-sided 97.5% quantiles of Student's t for df = 1..30; normal beyond.
+    const T: [f64; 30] = [
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+        2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
+        2.052, 2.048, 2.045, 2.042,
+    ];
+    let df = v.len() - 1;
+    let t = if df <= 30 { T[df - 1] } else { 1.96 };
+    (mean, t * (var / n).sqrt())
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let seeds = match args.as_slice() {
+        [] => 0,
+        [flag, n] if flag == "--seeds" => n.parse::<usize>().unwrap_or(0),
+        _ => 0,
+    };
+    if seeds == 0 {
+        if !args.is_empty() {
+            eprintln!("usage: coverage [--seeds N]");
+            std::process::exit(2)
+        }
+        simulate(DEFAULT_SEED, false);
+        return;
+    }
+    let runs: Vec<Outcome> = (0..seeds as u64)
+        .map(|i| simulate(DEFAULT_SEED.wrapping_add(i), true))
+        .collect();
+    assert!(runs.iter().all(|r| r.verified == r.encounters));
+    let row = |label: &str, f: &dyn Fn(&Outcome) -> f64| {
+        let v: Vec<f64> = runs.iter().map(f).collect();
+        let (m, h) = mean_ci(&v);
+        let lo = v.iter().cloned().fold(f64::INFINITY, f64::min);
+        let hi = v.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        println!(
+            "  {:<46} {:>8.1} \u{00b1} {:<6.1} [{:.0} to {:.0}]",
+            label, m, h, lo, hi
+        );
+    };
+    println!(
+        "coverage over {} seeds ({:#x} onward): mean \u{00b1} 95% CI [min to max]",
+        seeds, DEFAULT_SEED
+    );
+    row("inter-collective encounters", &|r| r.encounters as f64);
+    row("ordered pairs that met (of 72)", &|r| r.met as f64);
+    row("pairs authorizable by end of run", &|r| r.authorized as f64);
+    row("authorized only retroactively", &|r| r.retro as f64);
+    row("mean window, steps", &|r| r.mean_window);
+    row("bundles promoted that bulletin-only discards", &|r| {
+        r.windowed_bundles as f64
+    });
+    println!("  binding verified offline at every encounter in every run");
 }
