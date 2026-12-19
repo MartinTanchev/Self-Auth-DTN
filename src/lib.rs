@@ -83,10 +83,13 @@ pub mod prelude {
         adu_kind, bundle_overhead, decode_bcb, decode_bulletin, decode_bundle, decode_duplicity,
         decode_self_auth, delta_overhead, encode_bcb, encode_bulletin, encode_bundle,
         encode_duplicity, encode_self_auth, suite_sizes, SuiteSizes, WireError, ADU_BULLETIN,
-        ADU_BUNDLE, ADU_DUPLICITY, PQ65_SIZES, PQ_SIZES, SUITE_ML_DSA_65_LMOTS_SHA384,
-        SUITE_ML_DSA_87_LMOTS_SHA384, SUITE_MOCK, WIRE_VERSION,
+        ADU_BUNDLE, ADU_DUPLICITY, FN1024_SIZES, PQ65_SIZES, PQ_SIZES,
+        SUITE_FN_DSA_1024_LMOTS_SHA384, SUITE_ML_DSA_65_LMOTS_SHA384, SUITE_ML_DSA_87_LMOTS_SHA384,
+        SUITE_MOCK, WIRE_VERSION,
     };
 
+    #[cfg(feature = "fndsa")]
+    pub use crate::crypto::FnDsa1024;
     #[cfg(feature = "pq")]
     pub use crate::crypto::{MlDsa65, MlDsa87};
     #[cfg(feature = "pq")]

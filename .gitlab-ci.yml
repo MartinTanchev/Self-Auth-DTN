@@ -15,15 +15,15 @@ fmt-clippy:
   script:
     - rustup component add rustfmt clippy
     - cargo fmt --all -- --check
-    - cargo clippy --all-targets --features "pq ud3tn dtn7" -- -D warnings
-    - cargo clippy --lib --no-default-features --features pq -- -D warnings
+    - cargo clippy --all-targets --features "pq ud3tn dtn7 fndsa" -- -D warnings
+    - cargo clippy --lib --no-default-features --features "pq fndsa" -- -D warnings
 
 msrv:
   stage: check
   image: rust:1.88
   script:
-    - cargo build --all-targets --features "pq ud3tn dtn7"
-    - cargo test --features pq
+    - cargo build --all-targets --features "pq ud3tn dtn7 fndsa"
+    - cargo test --features "pq fndsa"
 
 deny:
   stage: check
@@ -35,8 +35,8 @@ test:
   stage: test
   script:
     - cargo test --all-targets
-    - cargo test --all-targets --features pq
-    - cargo test --all-targets --no-default-features --features "mock pq"
+    - cargo test --all-targets --features "pq fndsa"
+    - cargo test --all-targets --no-default-features --features "mock pq fndsa"
     - cargo test --all-targets --features "ud3tn dtn7"
     - command -v python3 || (apt-get update -qq && apt-get install -y -qq python3)
     - python3 integrations/lmots_ref.py
@@ -45,13 +45,13 @@ build-production:
   stage: test
   script:
     # The production build excludes the insecure mock backends entirely.
-    - cargo build --no-default-features --features pq
+    - cargo build --no-default-features --features "pq fndsa"
 
 bare-metal:
   stage: test
   script:
     - rustup target add thumbv7em-none-eabihf
-    - cargo build --lib --release --no-default-features --features pq --target thumbv7em-none-eabihf
+    - cargo build --lib --release --no-default-features --features "pq fndsa" --target thumbv7em-none-eabihf
 
 examples:
   stage: test
@@ -61,7 +61,7 @@ examples:
     - cargo run --release --example coverage
     - cargo run --release --example contactplan
     - cargo run --release --example refscenario
-    - cargo run --release --example footprint --features pq
+    - cargo run --release --example footprint --features "pq fndsa"
 
 fuzz:
   # Short smoke run of every target; run longer locally (see fuzz/README.md).

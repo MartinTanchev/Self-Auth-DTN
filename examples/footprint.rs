@@ -21,6 +21,7 @@
 //! with --release.
 //!
 //! Run with:  cargo run --release --example footprint --features pq
+//!            (add `fndsa` for FN-DSA-1024: --features "pq fndsa")
 
 #[cfg(feature = "pq")]
 mod measure {
@@ -107,6 +108,28 @@ mod measure {
             let (pk, sk) = MlDsa65::keygen(&[0u8; 32]);
             let sig = MlDsa65::sign(&sk, ctx::BIB, MSG);
             Box::new(move || assert!(MlDsa65::verify(&pk, ctx::BIB, MSG, &sig)))
+        }),
+        #[cfg(feature = "fndsa")]
+        ("FN-DSA-1024 keygen", || {
+            use self_auth_dtn::crypto::FnDsa1024;
+            Box::new(|| {
+                let _ = FnDsa1024::keygen(&[0u8; 32]);
+            })
+        }),
+        #[cfg(feature = "fndsa")]
+        ("FN-DSA-1024 sign", || {
+            use self_auth_dtn::crypto::FnDsa1024;
+            let (_, sk) = FnDsa1024::keygen(&[0u8; 32]);
+            Box::new(move || {
+                let _ = FnDsa1024::sign(&sk, ctx::BIB, MSG);
+            })
+        }),
+        #[cfg(feature = "fndsa")]
+        ("FN-DSA-1024 verify", || {
+            use self_auth_dtn::crypto::FnDsa1024;
+            let (pk, sk) = FnDsa1024::keygen(&[0u8; 32]);
+            let sig = FnDsa1024::sign(&sk, ctx::BIB, MSG);
+            Box::new(move || assert!(FnDsa1024::verify(&pk, ctx::BIB, MSG, &sig)))
         }),
         ("LM-OTS keygen", || {
             Box::new(|| {

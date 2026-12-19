@@ -5,7 +5,9 @@
 //! Run with:  cargo run --example overhead
 
 use self_auth_dtn::crypto::sizes::*;
-use self_auth_dtn::wire::{bundle_overhead, delta_overhead, SuiteSizes, PQ65_SIZES, PQ_SIZES};
+use self_auth_dtn::wire::{
+    bundle_overhead, delta_overhead, SuiteSizes, FN1024_SIZES, PQ65_SIZES, PQ_SIZES,
+};
 
 /// A classical baseline with the same framing: Ed25519 everywhere, X25519.
 const CLASSICAL: SuiteSizes = SuiteSizes {
@@ -117,6 +119,36 @@ fn main() {
             delta_overhead(&PQ_SIZES, k, 1024, false)
         );
     }
+
+    println!("\n  FN-DSA-1024 operational keys instead (Falcon, draft FIPS 206, category 5):");
+    for (label, k, full) in [
+        ("compact", 0usize, false),
+        ("full, 0 rotations", 0, true),
+        ("full, 4 rotations", 4, true),
+    ] {
+        println!(
+            "  {:<44} {:>8}  (ML-DSA-87: {})",
+            label,
+            o(&FN1024_SIZES, k, full, 1024, false),
+            o(&PQ_SIZES, k, full, 1024, false)
+        );
+    }
+    for k in [1usize, 2] {
+        println!(
+            "  {:<44} {:>8}  (ML-DSA-87: {})",
+            format!("delta, {k} new event(s)"),
+            delta_overhead(&FN1024_SIZES, k, 1024, false),
+            delta_overhead(&PQ_SIZES, k, 1024, false)
+        );
+    }
+    println!(
+        "  {:<44} {:>8}",
+        "compact, 64 KiB science payload",
+        format!(
+            "{:.1}%",
+            o(&FN1024_SIZES, 0, false, 65_536, false) as f64 / 65_536.0 * 100.0
+        )
+    );
 
     // For comparison: what 0.9 sent on every bundle (ML-DSA-65 everywhere,
     // full material always), from its own published sizes.

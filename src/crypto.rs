@@ -40,6 +40,10 @@ pub mod suite {
     /// As [`ML_DSA_87_LMOTS_SHA384`] with ML-DSA-65 (category 3) operational
     /// keys: about 1.3 kB less per bundle.
     pub const ML_DSA_65_LMOTS_SHA384: u64 = 3;
+    /// As [`ML_DSA_87_LMOTS_SHA384`] with FN-DSA-1024 (Falcon, draft FIPS
+    /// 206, category 5) operational keys: about 3.3 kB less per bundle.
+    /// Tracks a draft standard; see the README.
+    pub const FN_DSA_1024_LMOTS_SHA384: u64 = 4;
 }
 
 /// A one-time signature scheme for establishment keys.
@@ -102,6 +106,11 @@ pub mod sizes {
     // FIPS 204 ML-DSA-65 (category 3), kept for comparison tables.
     pub const ML_DSA_65_PK: usize = 1952;
     pub const ML_DSA_65_SIG: usize = 3309;
+
+    // FN-DSA-1024 (Falcon-1024, draft FIPS 206, category 5). Signatures are
+    // padded to a fixed length.
+    pub const FN_DSA_1024_PK: usize = 1793;
+    pub const FN_DSA_1024_SIG: usize = 1280;
 
     // RFC 8554 LMOTS_SHA256_N32_W8.
     pub const LMOTS_PK: usize = crate::lmots::PK_LEN;
@@ -305,6 +314,95 @@ ml_dsa_backend!(
     ml_dsa_65,
     suite::ML_DSA_65_LMOTS_SHA384
 );
+
+// ---------------------------------------------------------------------------
+// FN-DSA-1024 (Falcon) via `fn-dsa`, behind `fndsa`. Draft FIPS 206.
+// ---------------------------------------------------------------------------
+
+/// FN-DSA-1024 (Falcon-1024, draft FIPS 206, category 5) operational keys.
+/// Suite [`suite::FN_DSA_1024_LMOTS_SHA384`].
+///
+/// - The secret key is kept encoded and decoded for each signature, so it
+///   can be wiped ([`SignatureScheme::destroy`]) and the type stays `Send +
+///   Sync`. Decoding costs time on every signature; `bench` measures it.
+/// - FN-DSA signing needs fresh randomness. With `std` it comes from the OS.
+///   Without `std` it is derived from the secret key, the context and the
+///   message (SHA-384), so the same message always gets the same signature:
+///   a repeated (key, message) pair never yields two different signatures,
+///   which is what Falcon must avoid.
+/// - Signing uses floating point: hardware on x86_64 and aarch64, a
+///   portable emulation elsewhere (Cortex-M among them), which `fn-dsa` makes
+///   a best effort to keep constant-time. Key generation and verification
+///   are integer-only.
+#[cfg(feature = "fndsa")]
+pub struct FnDsa1024;
+
+#[cfg(feature = "fndsa")]
+impl SignatureScheme for FnDsa1024 {
+    type SecretKey = Vec<u8>;
+    type Establishment = LmOts;
+    const SUITE: u64 = suite::FN_DSA_1024_LMOTS_SHA384;
+    const PK_LEN: usize = fn_dsa::vrfy_key_size(fn_dsa::FN_DSA_LOGN_1024);
+    const SIG_LEN: usize = fn_dsa::signature_size(fn_dsa::FN_DSA_LOGN_1024);
+
+    fn keygen(seed: &[u8; 32]) -> (Vec<u8>, Self::SecretKey) {
+        use fn_dsa::KeyPairGenerator;
+        let logn = fn_dsa::FN_DSA_LOGN_1024;
+        let mut sk = vec![0u8; fn_dsa::sign_key_size(logn)];
+        let mut vk = vec![0u8; fn_dsa::vrfy_key_size(logn)];
+        // Deterministic from the caller's seed, as for ML-DSA.
+        let mut rng = crate::rng::SeededRng::from_seed(seed);
+        fn_dsa::KeyPairGenerator1024::default().keygen(logn, &mut rng, &mut sk, &mut vk);
+        (vk, sk)
+    }
+
+    fn sign(secret: &Self::SecretKey, ctx: &[u8], message: &[u8]) -> Vec<u8> {
+        use fn_dsa::SigningKey;
+        let mut sk = fn_dsa::SigningKey1024::decode(secret).expect("fn-dsa signing key");
+        let mut sig = vec![0u8; Self::SIG_LEN];
+        let dc = fn_dsa::DomainContext(ctx);
+        #[cfg(feature = "std")]
+        let done = sk.sign(
+            &mut rand_core::OsRng,
+            &dc,
+            &fn_dsa::HASH_ID_RAW,
+            message,
+            &mut sig,
+        );
+        #[cfg(not(feature = "std"))]
+        let done = {
+            let d =
+                crate::hash::h_parts(&[b"self-auth-dtn/fn-dsa/rnd", secret, &framed(ctx, message)]);
+            let mut seed = [0u8; 32];
+            seed.copy_from_slice(&d[..32]);
+            let mut rng = crate::rng::SeededRng::from_seed(&seed);
+            crate::wipe::wipe(&mut seed);
+            sk.sign(&mut rng, &dc, &fn_dsa::HASH_ID_RAW, message, &mut sig)
+        };
+        done.expect("fn-dsa sign failed");
+        sig
+    }
+
+    fn verify(public_key: &[u8], ctx: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        use fn_dsa::VerifyingKey;
+        if public_key.len() != Self::PK_LEN || signature.len() != Self::SIG_LEN {
+            return false;
+        }
+        match fn_dsa::VerifyingKey1024::decode(public_key) {
+            Some(vk) => vk.verify(
+                signature,
+                &fn_dsa::DomainContext(ctx),
+                &fn_dsa::HASH_ID_RAW,
+                message,
+            ),
+            None => false,
+        }
+    }
+
+    fn destroy(secret: &mut Self::SecretKey) {
+        crate::wipe::wipe(secret.as_mut_slice());
+    }
+}
 
 #[cfg(all(test, feature = "mock"))]
 mod tests {

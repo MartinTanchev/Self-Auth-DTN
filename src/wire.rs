@@ -71,6 +71,7 @@ pub const ADU_BULLETIN: u64 = 2;
 pub const ADU_DUPLICITY: u64 = 3;
 
 pub use crate::crypto::suite::{
+    FN_DSA_1024_LMOTS_SHA384 as SUITE_FN_DSA_1024_LMOTS_SHA384,
     ML_DSA_65_LMOTS_SHA384 as SUITE_ML_DSA_65_LMOTS_SHA384,
     ML_DSA_87_LMOTS_SHA384 as SUITE_ML_DSA_87_LMOTS_SHA384, MOCK as SUITE_MOCK,
 };
@@ -343,6 +344,16 @@ pub const PQ65_SIZES: SuiteSizes = SuiteSizes {
     suite: crate::crypto::suite::ML_DSA_65_LMOTS_SHA384,
     op_pk: crate::crypto::sizes::ML_DSA_65_PK,
     op_sig: crate::crypto::sizes::ML_DSA_65_SIG,
+    est_pk: crate::crypto::sizes::LMOTS_PK,
+    est_sig: crate::crypto::sizes::LMOTS_SIG,
+    kem_ct: crate::crypto::sizes::ML_KEM_1024_CT,
+};
+
+/// FN-DSA-1024 operational keys, LM-OTS establishment keys, ML-KEM-1024.
+pub const FN1024_SIZES: SuiteSizes = SuiteSizes {
+    suite: crate::crypto::suite::FN_DSA_1024_LMOTS_SHA384,
+    op_pk: crate::crypto::sizes::FN_DSA_1024_PK,
+    op_sig: crate::crypto::sizes::FN_DSA_1024_SIG,
     est_pk: crate::crypto::sizes::LMOTS_PK,
     est_sig: crate::crypto::sizes::LMOTS_SIG,
     kem_ct: crate::crypto::sizes::ML_KEM_1024_CT,

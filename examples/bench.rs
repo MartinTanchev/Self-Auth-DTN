@@ -1,6 +1,7 @@
 //! Timing for the real backends. Indicative numbers only.
 //!
 //! Run with:  cargo run --release --example bench --features pq
+//!            (add `fndsa` for FN-DSA-1024: --features "pq fndsa")
 
 #[cfg(feature = "pq")]
 fn main() {
@@ -46,6 +47,40 @@ fn main() {
     println!("  keygen     : {:?}", sig_keygen);
     println!("  sign       : {:?}", sign);
     println!("  verify     : {:?}  (all verified: {})", verify, ok);
+
+    // --- FN-DSA-1024 (optional third suite) ---
+    #[cfg(feature = "fndsa")]
+    {
+        use self_auth_dtn::crypto::FnDsa1024;
+        let t = Instant::now();
+        let mut kp = FnDsa1024::keygen(&seed);
+        for _ in 1..iters / 10 {
+            kp = FnDsa1024::keygen(&seed);
+        }
+        let keygen = avg(t, (iters / 10).max(1));
+        let (pk, sk) = kp;
+        let t = Instant::now();
+        let mut sig = FnDsa1024::sign(&sk, ctx::BIB, message);
+        for _ in 1..iters {
+            sig = FnDsa1024::sign(&sk, ctx::BIB, message);
+        }
+        let sign = avg(t, iters);
+        let t = Instant::now();
+        let mut ok = true;
+        for _ in 0..iters {
+            ok &= FnDsa1024::verify(&pk, ctx::BIB, message, &sig);
+        }
+        let verify = avg(t, iters);
+        println!("\nFN-DSA-1024 (Falcon, draft FIPS 206), operational keys");
+        println!("  public key : {} bytes", pk.len());
+        println!("  signature  : {} bytes", sig.len());
+        println!("  keygen     : {:?}", keygen);
+        println!(
+            "  sign       : {:?}  (includes decoding the secret key)",
+            sign
+        );
+        println!("  verify     : {:?}  (all verified: {})", verify, ok);
+    }
 
     // --- LM-OTS (establishment keys) ---
     let n = iters / 10;

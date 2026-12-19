@@ -41,6 +41,11 @@ mock = []
 # Key generation is deterministic from the caller's 32-byte seed via a
 # ChaCha20 DRBG (`rng`), so the seed parameter is honest on every backend.
 pq = ["dep:fips204", "dep:fips203"]
+# FN-DSA-1024 (Falcon, draft FIPS 206) operational keys, as a third suite
+# next to ML-DSA-87/65: about 3.4 times smaller compact bundles. The
+# standard is not final and keys from `fn-dsa` 0.4 may not interoperate
+# with it; see README, "FN-DSA". Pairs with `pq` for ML-KEM.
+fndsa = ["dep:fn-dsa"]
 
 [dependencies]
 # AEAD: RustCrypto's ChaCha20-Poly1305, independently audited (NCC Group).
@@ -58,6 +63,9 @@ rand_chacha = { version = "0.3", default-features = false }
 # `std` asks for it. Both crates are no_std and allocation-free.
 fips204 = { version = "0.5.1", optional = true, default-features = false, features = ["ml-dsa-87", "ml-dsa-65"] }
 fips203 = { version = "0.4", optional = true, default-features = false, features = ["ml-kem-1024"] }
+# FN-DSA (draft FIPS 206) by Thomas Pornin, pure Rust, no_std, pulled in only
+# under `fndsa`. Not audited, and tracks a draft standard.
+fn-dsa = { version = "0.4", optional = true, default-features = false }
 
 [dev-dependencies]
 # The crate's own tests and examples run on the mock backends.

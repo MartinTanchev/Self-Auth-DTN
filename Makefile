@@ -30,16 +30,16 @@ formal:
 	./formal/prove-lemmas.sh
 
 bench:
-	cargo run --release --example bench --features pq
+	cargo run --release --example bench --features "pq fndsa"
 
 pq:
-	cargo test --all-targets --features pq
+	cargo test --all-targets --features "pq fndsa"
 
 # no_std: the library and the suite without the std feature. The bare-metal
 # build needs `rustup target add thumbv7em-none-eabihf`.
 nostd:
-	cargo test --all-targets --no-default-features --features "mock pq"
-	cargo build --lib --release --no-default-features --features pq --target thumbv7em-none-eabihf
+	cargo test --all-targets --no-default-features --features "mock pq fndsa"
+	cargo build --lib --release --no-default-features --features "pq fndsa" --target thumbv7em-none-eabihf
 
 # Two real uD3TN nodes; see integrations/ud3tn/README.md. Needs UD3TN_DIR.
 ud3tn:
@@ -55,8 +55,8 @@ fmt:
 	cargo fmt --all
 
 clippy:
-	cargo clippy --all-targets --features "pq ud3tn dtn7" -- -D warnings
-	cargo clippy --lib --no-default-features --features pq -- -D warnings
+	cargo clippy --all-targets --features "pq ud3tn dtn7 fndsa" -- -D warnings
+	cargo clippy --lib --no-default-features --features "pq fndsa" -- -D warnings
 
 # Needs nightly and cargo-fuzz; see fuzz/README.md.
 fuzz:

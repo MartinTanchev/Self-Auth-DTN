@@ -6,9 +6,10 @@ tell **who sent a bundle from the bundle alone**: offline, with no lookup and
 no handshake, before any key bulletin has arrived.
 
 Research prototype, version 0.11.0. Post-quantum (ML-DSA-87 or ML-DSA-65,
-LM-OTS, ML-KEM-1024, feature `pq`), `no_std`, tested against a real bundle
-agent (uD3TN), with a client for a second (dtn7-rs), and Tamarin models of
-its security properties.
+LM-OTS, ML-KEM-1024, feature `pq`; optionally FN-DSA-1024, feature
+`fndsa`), `no_std`, tested against a real bundle agent (uD3TN), with a
+client for a second (dtn7-rs), and Tamarin models of its security
+properties.
 
 ## Quick start
 
@@ -22,6 +23,8 @@ cargo run --release --example refscenario -- all --sweep > sweep.csv   # sensiti
 cargo build --lib --no-default-features --features pq --target thumbv7em-none-eabihf   # bare metal
 cargo run --release --example coverage -- --seeds 100   # synthetic plan, 95% confidence intervals
 cargo run --release --example footprint --features pq  # heap, stack, time per operation (host)
+cargo run --example overhead                           # includes FN-DSA-1024 rows
+cargo test --all-targets --features "pq fndsa"         # adds the FN-DSA-1024 suite
 UD3TN_DIR=~/ud3tn ./integrations/ud3tn/run-local.sh   # two real uD3TN nodes
 ./integrations/dtn7/run-local.sh                       # two dtn7-rs nodes (not yet run, see its README)
 make formal                                   # Tamarin proofs, one lemma at a time
@@ -148,9 +151,10 @@ waiting for a trusted hop costs against taking any hop now.
 - **Pluggable crypto.** `SignatureScheme` (operational keys) names its
   `OneTimeScheme` (establishment keys); `KemScheme` for encapsulation. Real
   backends: `fips204` (ML-DSA-87, ML-DSA-65), in-crate LM-OTS over RustCrypto
-  `sha2`, `fips203` (ML-KEM-1024), RustCrypto `chacha20poly1305`. Every
-  signature carries a context label (inception, event, BIB, bulletin), and
-  the BIB binds the algorithm suite.
+  `sha2`, `fips203` (ML-KEM-1024), RustCrypto `chacha20poly1305`, and
+  optionally `fn-dsa` (FN-DSA-1024). Every signature carries a context
+  label (inception, event, BIB, bulletin), and the BIB binds the algorithm
+  suite.
 - **Hostile-input decoding.** A hand-written CBOR subset (RFC 8949,
   deterministic encoding): lengths and counts are checked before anything is
   allocated, trailing bytes, unknown tags and non-minimal integers are
@@ -230,6 +234,43 @@ sender and receiver after each rotation; in the CCSDS Mars scenario that is
 Both suites use LM-OTS establishment keys, SHA-384 bindings and ML-KEM-1024.
 ML-DSA-87 (category 5) costs 1.3 kB per bundle more than ML-DSA-65 (category
 3); in the scenarios below that changes latency by at most 2.5 hours.
+
+### FN-DSA-1024 (optional, draft standard)
+
+Feature `fndsa` adds a third suite (id 4): FN-DSA-1024 (Falcon, category 5)
+operational keys, everything else as above.
+
+| shape (1 KiB payload) | FN-DSA-1024 | ML-DSA-87 |
+|---|---:|---:|
+| compact | 1,408 | 4,755 |
+| full, no rotations | 4,562 | 12,055 |
+| full, 4 rotations | 11,705 | 19,997 |
+| delta, 1 new event | 4,593 | 8,739 |
+
+A compact bundle is 3.4 times smaller: 2.2% of a 64 KiB science bundle
+instead of 7.3%. On the CCSDS Mars scenario that is 345 GB of traffic over
+30 days instead of 363 GB. Latency barely moves there (bulletin-only 7.8 d
+against 8.0 d, self-auth unchanged), because the links are filled by
+science, not signatures; the saving matters most on thin links and small
+payloads.
+
+Why it is not the default:
+
+- **FIPS 206 is a draft.** The backend, `fn-dsa` 0.4 (Thomas Pornin,
+  Unlicense), says its keys may not interoperate with the final standard.
+  Treat suite 4 as experimental until the standard and the crate settle.
+- **Signing uses floating point**, hardware on x86_64 and aarch64 and a
+  portable emulation elsewhere (Cortex-M included), which the crate makes a
+  best effort to keep constant-time. Key generation and verification are
+  integer-only, so receivers and relays are unaffected.
+- **Signing needs randomness.** With `std` it comes from the OS. Without it,
+  it is derived from the secret key and the message (the same message
+  always gets the same signature).
+- Not in CNSA 2.0, which names ML-DSA-87.
+
+`overhead`, `bench`, `footprint` (with `--features "pq fndsa"`) and
+`refscenario --suite fn` report it. `tests/fndsa.rs` pins its sizes to real
+bundles.
 
 ## CCSDS reference scenarios
 
@@ -364,6 +405,10 @@ contacts as ION contact plans (`ionrc` syntax), for ION or for other tools.
 - **dtn7-rs client** (feature `dtn7`), endpoint program and harness, not yet
   run against dtnd.
 - `fips204` 0.5.1 (RUSTSEC-2026-0682).
+- **FN-DSA-1024 suite** (feature `fndsa`, draft FIPS 206): compact bundles
+  of 1,408 B instead of 4,755 B.
+- **`refscenario`**: a wait-bound policy and `--drop F` (planned contacts
+  that never come).
 
 Correction to the 0.10 notes: they said GitLab CI mirrored GitHub's. It did
 not run `cargo deny`, the fuzz smoke run or the LM-OTS reference check; it
@@ -427,6 +472,7 @@ The wire format is now version 4; earlier versions are refused.
   agent. The dtn7-rs path has not been run against dtnd.
 - Without `std`, ML-DSA signs deterministically (FIPS 204 permits it), which
   is more exposed to fault and side-channel attacks than hedged signing.
+- FN-DSA-1024 (`fndsa`) tracks a draft standard; see "FN-DSA-1024" above.
 - The AEAD is RustCrypto's `chacha20poly1305` (audited by NCC Group) and the
   hash RustCrypto's `sha2`. The FIPS 204/203 crates pass NIST vectors but are
   not independently audited. LM-OTS is in-crate, checked against an

@@ -95,13 +95,13 @@
 //! Options:   [lunar|mars|all]  --case federation|cross-support|all
 //!            --peer-day D (10)  --contacts actual|planned (actual)
 //!            --sample-min M (60)  --late orange|blue (orange)  --dir PATH
-//!            --suite 87|65 (87)  --load X (1.0)  --patience H (24)  --sweep
+//!            --suite 87|65|fn (87; fn = FN-DSA-1024)  --load X (1.0)  --patience H (24)  --sweep
 //!            --drop F (0: fraction of actual cross-collective contacts that
 //!            never come; the plan still lists them)  --export-ion DIR
 
 use self_auth_dtn::prelude::*;
 use self_auth_dtn::routing::{Contact as PlanContact, ContactPlan};
-use self_auth_dtn::wire::{bundle_overhead, SuiteSizes, PQ65_SIZES, PQ_SIZES};
+use self_auth_dtn::wire::{bundle_overhead, SuiteSizes, FN1024_SIZES, PQ65_SIZES, PQ_SIZES};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -2062,7 +2062,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: refscenario [lunar|mars|all] [--case federation|cross-support|all] [--peer-day D] \
          [--contacts actual|planned] [--sample-min M] [--late orange|blue] [--dir PATH] \
-         [--suite 87|65] [--load X] [--patience H] [--drop F] [--sweep] [--export-ion DIR]"
+         [--suite 87|65|fn] [--load X] [--patience H] [--drop F] [--sweep] [--export-ion DIR]"
     );
     std::process::exit(2)
 }
@@ -2122,6 +2122,7 @@ fn main() {
                 (opts.suite, opts.suite_name) = match val(i).as_str() {
                     "87" => (PQ_SIZES, "ML-DSA-87"),
                     "65" => (PQ65_SIZES, "ML-DSA-65"),
+                    "fn" => (FN1024_SIZES, "FN-DSA-1024"),
                     _ => usage(),
                 };
                 i += 1;
