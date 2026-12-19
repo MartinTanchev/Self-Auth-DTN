@@ -74,9 +74,10 @@ pub mod prelude {
         Sender, Verdict, DEFAULT_LIFETIME, UNSPECIFIED_LINK,
     };
     pub use crate::wire::{
-        adu_kind, bundle_overhead, decode_bcb, decode_bulletin, decode_bundle, decode_self_auth,
-        encode_bcb, encode_bulletin, encode_bundle, encode_self_auth, suite_sizes, SuiteSizes,
-        WireError, ADU_BULLETIN, ADU_BUNDLE, PQ65_SIZES, PQ_SIZES, SUITE_ML_DSA_65_LMOTS_SHA384,
+        adu_kind, bundle_overhead, decode_bcb, decode_bulletin, decode_bundle, decode_duplicity,
+        decode_self_auth, encode_bcb, encode_bulletin, encode_bundle, encode_duplicity,
+        encode_self_auth, suite_sizes, SuiteSizes, WireError, ADU_BULLETIN, ADU_BUNDLE,
+        ADU_DUPLICITY, PQ65_SIZES, PQ_SIZES, SUITE_ML_DSA_65_LMOTS_SHA384,
         SUITE_ML_DSA_87_LMOTS_SHA384, SUITE_MOCK, WIRE_VERSION,
     };
 

@@ -540,6 +540,9 @@ pub struct ReceiverLimits {
     pub max_pending_bytes_per_link: usize,
     /// Optional rate limit per link, charged before any signature work.
     pub link_rate: Option<LinkRate>,
+    /// Duplicity reports waiting to be sent to the own collective (oldest
+    /// dropped). See [`Receiver::take_duplicity_reports`].
+    pub max_duplicity_reports: usize,
 }
 
 /// Which link (convergence-layer contact) a bundle arrived on. Chosen by the
@@ -575,6 +578,7 @@ impl Default for ReceiverLimits {
             max_held_bytes_per_link: 32 << 20,
             max_pending_bytes_per_link: 2 << 20,
             link_rate: None,
+            max_duplicity_reports: 64,
         }
     }
 }
@@ -660,6 +664,8 @@ pub struct Receiver<K: KemScheme> {
     forks: BTreeMap<NodeId, Option<Box<DuplicityEvidence>>>,
     /// Identities of bundles already accepted.
     seen: SeenCache,
+    /// Checkable evidence not yet handed to the caller.
+    reports: VecDeque<DuplicityEvidence>,
     tick: u64,
 }
 
@@ -689,6 +695,7 @@ impl<K: KemScheme> Receiver<K> {
             pending_bytes: 0,
             forks: BTreeMap::new(),
             seen: SeenCache::new(limits.max_seen),
+            reports: VecDeque::new(),
             tick: 0,
         }
     }
@@ -912,9 +919,17 @@ impl<K: KemScheme> Receiver<K> {
                         LogCheck::Stale => return Err(VerifyError::StaleKeyLog),
                         LogCheck::Fork(evidence) => {
                             // Keep the first evidence; fill it in if the first
-                            // sighting came through a light watermark.
+                            // sighting came through a light watermark. The
+                            // first checkable evidence is also queued as a
+                            // report for the own collective.
                             let slot = self.forks.entry(node_id).or_insert(None);
                             if slot.is_none() {
+                                if let Some(ev) = &evidence {
+                                    self.reports.push_back((**ev).clone());
+                                    while self.reports.len() > self.limits.max_duplicity_reports {
+                                        self.reports.pop_front();
+                                    }
+                                }
                                 *slot = evidence;
                             }
                             return Err(VerifyError::Duplicity);
@@ -1167,6 +1182,16 @@ impl<K: KemScheme> Receiver<K> {
             }
         }
         out
+    }
+
+    /// Take the duplicity evidence found since the last call. Each fork with
+    /// checkable evidence is reported once. Carry each report to the own
+    /// collective ([`crate::wire::encode_duplicity`]), whose authority turns
+    /// it into a revocation ([`crate::bulletin::Authority::revoke_for_duplicity`]).
+    /// A fork seen only through a light watermark is refused but yields no
+    /// report: without the full log there is no checkable evidence.
+    pub fn take_duplicity_reports(&mut self) -> Vec<DuplicityEvidence> {
+        self.reports.drain(..).collect()
     }
 
     /// Bundle identities remembered for deduplication.

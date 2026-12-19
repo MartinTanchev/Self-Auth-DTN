@@ -52,7 +52,7 @@ use crate::bulletin::{Bulletin, BulletinBody, RevocationReason};
 use crate::crypto::{OneTimeScheme, SignatureScheme};
 use crate::hash::{Digest, DIGEST_LEN};
 use crate::identity::InceptionRecord;
-use crate::keylog::{KeyEvent, LogRef, SelfAuthBlock};
+use crate::keylog::{DuplicityEvidence, KeyEvent, LogRef, SelfAuthBlock};
 use crate::naming::SourceName;
 use crate::verify::{Bcb, Bib, Bundle, Creation, Payload};
 
@@ -63,6 +63,8 @@ pub const WIRE_VERSION: u64 = 4;
 pub const ADU_BUNDLE: u64 = 1;
 /// Carriage tag: a bulletin ([`encode_bulletin`]).
 pub const ADU_BULLETIN: u64 = 2;
+/// Carriage tag: duplicity evidence ([`encode_duplicity`]).
+pub const ADU_DUPLICITY: u64 = 3;
 
 pub use crate::crypto::suite::{
     ML_DSA_65_LMOTS_SHA384 as SUITE_ML_DSA_65_LMOTS_SHA384,
@@ -149,14 +151,46 @@ pub fn encode_self_auth(block: &SelfAuthBlock, alg_suite: u64) -> Vec<u8> {
 
     put_array(&mut buf, block.rotations.len() as u64);
     for ev in &block.rotations {
-        put_array(&mut buf, 6);
-        put_uint(&mut buf, ev.event_index as u64);
-        put_bstr(&mut buf, &ev.revealed_public_key);
-        put_bstr(&mut buf, &ev.operational_commitment);
-        put_bstr(&mut buf, &ev.next_commitment);
-        put_bstr(&mut buf, &ev.prior_event_hash);
-        put_bstr(&mut buf, &ev.signature);
+        put_event(&mut buf, ev);
     }
+    buf
+}
+
+fn put_event(buf: &mut Vec<u8>, ev: &KeyEvent) {
+    put_array(buf, 6);
+    put_uint(buf, ev.event_index as u64);
+    put_bstr(buf, &ev.revealed_public_key);
+    put_bstr(buf, &ev.operational_commitment);
+    put_bstr(buf, &ev.next_commitment);
+    put_bstr(buf, &ev.prior_event_hash);
+    put_bstr(buf, &ev.signature);
+}
+
+/// Encode duplicity evidence for carriage as a bundle payload, so a receiver
+/// can send it to its own collective:
+///
+/// ```text
+/// [ 3, 4, alg_suite, node_id, [ first_public_key, next_commitment, metadata ],
+///   inception_sig, [ prefix events ... ], first_seen_event, conflicting_event ]
+/// ```
+pub fn encode_duplicity(ev: &DuplicityEvidence, alg_suite: u64) -> Vec<u8> {
+    let mut buf = Vec::new();
+    put_array(&mut buf, 9);
+    put_uint(&mut buf, ADU_DUPLICITY);
+    put_uint(&mut buf, WIRE_VERSION);
+    put_uint(&mut buf, alg_suite);
+    put_bstr(&mut buf, &ev.node_id);
+    put_array(&mut buf, 3);
+    put_bstr(&mut buf, &ev.inception.first_public_key);
+    put_bstr(&mut buf, &ev.inception.next_commitment);
+    put_bstr(&mut buf, &ev.inception.metadata);
+    put_bstr(&mut buf, &ev.inception_sig);
+    put_array(&mut buf, ev.prefix.len() as u64);
+    for e in &ev.prefix {
+        put_event(&mut buf, e);
+    }
+    put_event(&mut buf, &ev.first_seen);
+    put_event(&mut buf, &ev.conflicting);
     buf
 }
 
@@ -504,6 +538,24 @@ impl<'a> Cur<'a> {
         }
     }
 
+    fn event(&mut self) -> Result<KeyEvent, WireError> {
+        if self.array()? != 6 {
+            return Err(WireError::Malformed);
+        }
+        let event_index = self.uint()?;
+        if event_index > u32::MAX as u64 {
+            return Err(WireError::Malformed);
+        }
+        Ok(KeyEvent {
+            event_index: event_index as u32,
+            revealed_public_key: self.bstr()?,
+            operational_commitment: self.digest()?,
+            next_commitment: self.digest()?,
+            prior_event_hash: self.digest()?,
+            signature: self.bstr()?,
+        })
+    }
+
     fn done(&self) -> Result<(), WireError> {
         if self.p == self.d.len() {
             Ok(())
@@ -543,21 +595,7 @@ pub fn decode_self_auth(bytes: &[u8]) -> Result<(u64, SelfAuthBlock), WireError>
     }
     let mut rotations = Vec::with_capacity(n_rot as usize);
     for _ in 0..n_rot {
-        if c.array()? != 6 {
-            return Err(WireError::Malformed);
-        }
-        let event_index = c.uint()?;
-        if event_index > u32::MAX as u64 {
-            return Err(WireError::Malformed);
-        }
-        rotations.push(KeyEvent {
-            event_index: event_index as u32,
-            revealed_public_key: c.bstr()?,
-            operational_commitment: c.digest()?,
-            next_commitment: c.digest()?,
-            prior_event_hash: c.digest()?,
-            signature: c.bstr()?,
-        });
+        rotations.push(c.event()?);
     }
     c.done()?;
 
@@ -604,14 +642,61 @@ pub fn decode_bcb(bytes: &[u8]) -> Result<Bcb, WireError> {
 }
 
 /// Which carriage a payload holds, without decoding it: [`ADU_BUNDLE`],
-/// [`ADU_BULLETIN`], or `None` if it is neither.
+/// [`ADU_BULLETIN`], [`ADU_DUPLICITY`], or `None` if it is none of them.
 pub fn adu_kind(bytes: &[u8]) -> Option<u64> {
     let mut c = Cur { d: bytes, p: 0 };
     c.array().ok()?;
     match c.uint().ok()? {
-        k @ (ADU_BUNDLE | ADU_BULLETIN) => Some(k),
+        k @ (ADU_BUNDLE | ADU_BULLETIN | ADU_DUPLICITY) => Some(k),
         _ => None,
     }
+}
+
+/// Decode carried duplicity evidence. Returns the algorithm suite and the
+/// evidence. Nothing is verified here: hand it to
+/// [`crate::bulletin::Authority::revoke_for_duplicity`] or
+/// [`crate::keylog::verify_duplicity`].
+pub fn decode_duplicity(bytes: &[u8]) -> Result<(u64, DuplicityEvidence), WireError> {
+    let mut c = Cur { d: bytes, p: 0 };
+    if c.array()? != 9 || c.uint()? != ADU_DUPLICITY {
+        return Err(WireError::Malformed);
+    }
+    if c.uint()? != WIRE_VERSION {
+        return Err(WireError::UnsupportedVersion);
+    }
+    let alg_suite = c.uint()?;
+    let node_id = c.digest()?;
+    if c.array()? != 3 {
+        return Err(WireError::Malformed);
+    }
+    let inception = InceptionRecord {
+        first_public_key: c.bstr()?,
+        next_commitment: c.digest()?,
+        metadata: c.bstr()?,
+    };
+    let inception_sig = c.bstr()?;
+    let n = c.array()?;
+    if n >= crate::keylog::MAX_KEY_EVENTS as u64 {
+        return Err(WireError::Malformed);
+    }
+    let mut prefix = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        prefix.push(c.event()?);
+    }
+    let first_seen = c.event()?;
+    let conflicting = c.event()?;
+    c.done()?;
+    Ok((
+        alg_suite,
+        DuplicityEvidence {
+            node_id,
+            inception,
+            inception_sig,
+            prefix,
+            first_seen,
+            conflicting,
+        },
+    ))
 }
 
 /// Decode a carried bundle. Returns the algorithm suite and the bundle. The

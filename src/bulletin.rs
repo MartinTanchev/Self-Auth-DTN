@@ -17,6 +17,9 @@ pub enum RevocationReason {
     Superseded,
     /// Unspecified.
     Unspecified,
+    /// Checkable duplicity evidence showed one establishment key signing two
+    /// different rotation events ([`Authority::revoke_for_duplicity`]).
+    Equivocation,
 }
 
 impl RevocationReason {
@@ -25,6 +28,7 @@ impl RevocationReason {
             RevocationReason::KeyCompromise => 1,
             RevocationReason::Superseded => 2,
             RevocationReason::Unspecified => 3,
+            RevocationReason::Equivocation => 4,
         }
     }
 
@@ -33,6 +37,7 @@ impl RevocationReason {
             1 => Some(RevocationReason::KeyCompromise),
             2 => Some(RevocationReason::Superseded),
             3 => Some(RevocationReason::Unspecified),
+            4 => Some(RevocationReason::Equivocation),
             _ => None,
         }
     }
@@ -283,6 +288,31 @@ impl<S: SignatureScheme> Authority<S> {
 
     /// Withdraw trust in an identifier. Never expires. The compromise onset is
     /// unknown, so receivers conservatively void everything held.
+    /// Revoke the identifier that duplicity evidence accuses, if the evidence
+    /// checks ([`crate::keylog::verify_duplicity`]); `None` if it does not.
+    /// A receiver that detects a fork queues the evidence
+    /// ([`crate::verify::Receiver::take_duplicity_reports`]); carried to its
+    /// own collective ([`crate::wire::encode_duplicity`]), it ends here.
+    ///
+    /// `effective_at` is when the compromise is believed to have begun. The
+    /// evidence proves that an establishment key signed twice, not when it
+    /// was stolen, so 0 (unknown: nothing held under the identifier
+    /// promotes) is the safe default.
+    pub fn revoke_for_duplicity(
+        &mut self,
+        evidence: &crate::keylog::DuplicityEvidence,
+        effective_at: u64,
+    ) -> Option<Bulletin> {
+        if !crate::keylog::verify_duplicity::<S>(evidence) {
+            return None;
+        }
+        Some(self.revoke_effective(
+            &evidence.node_id,
+            RevocationReason::Equivocation,
+            effective_at,
+        ))
+    }
+
     pub fn revoke(&mut self, node_id: &NodeId, reason: RevocationReason) -> Bulletin {
         self.revoke_effective(node_id, reason, 0)
     }
