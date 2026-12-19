@@ -1,4 +1,4 @@
-.PHONY: test demo overhead coverage contactplan refscenario sweep formal bench pq nostd ud3tn fmt clippy fuzz deny lmots-ref clean
+.PHONY: test demo overhead coverage contactplan refscenario sweep formal bench pq nostd ud3tn dtn7 fmt clippy fuzz deny lmots-ref clean
 
 test:
 	cargo test --all-targets
@@ -46,11 +46,16 @@ ud3tn:
 	cargo test --all-targets --features ud3tn
 	./integrations/ud3tn/run-local.sh
 
+# Two real dtn7-rs nodes; see integrations/dtn7/README.md. Needs dtnd on PATH.
+dtn7:
+	cargo test --all-targets --features dtn7
+	./integrations/dtn7/run-local.sh
+
 fmt:
 	cargo fmt --all
 
 clippy:
-	cargo clippy --all-targets --features "pq ud3tn" -- -D warnings
+	cargo clippy --all-targets --features "pq ud3tn dtn7" -- -D warnings
 	cargo clippy --lib --no-default-features --features pq -- -D warnings
 
 # Needs nightly and cargo-fuzz; see fuzz/README.md.

@@ -19,14 +19,15 @@ cargo +nightly fuzz run receiver -- -max_total_time=600
 | `decode_duplicity` | never panics; anything accepted re-encodes to exactly the input; checking it never panics |
 | `snapshot_restore` | restoring arbitrary bytes never panics; whatever restores snapshots to bytes that restore to the same state |
 | `ion_plan` | parsing arbitrary text as an ION contact plan never panics, nor does routing over whatever parses |
+| `bp7_payload` | reading arbitrary bytes as the RFC 9171 bundle dtnd hands an application never panics |
 
 ## Seeds
 
 `cargo run --example fuzz_corpus -- fuzz/corpus` writes valid frames of
 every kind (bundles full, compact, delta and confidential; bulletins;
-self-auth blocks; duplicity evidence; snapshots; ION plans) into the
-directories cargo-fuzz reads by default, so the fuzzer starts past the
-decoders. CI and `make fuzz` do this first.
+self-auth blocks; duplicity evidence; snapshots; ION plans; BP7 bundles as
+dtnd delivers them) into the directories cargo-fuzz reads by default, so
+the fuzzer starts past the decoders. CI and `make fuzz` do this first.
 
 ## Overnight
 

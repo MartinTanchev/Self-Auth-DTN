@@ -36,6 +36,8 @@ pub mod aead;
 pub mod bulletin;
 pub mod codec;
 pub mod crypto;
+#[cfg(feature = "dtn7")]
+pub mod dtn7;
 pub mod hash;
 pub mod identity;
 pub mod kem;

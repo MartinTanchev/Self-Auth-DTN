@@ -26,6 +26,9 @@ std = ["fips204?/default-rng", "rand_core/getrandom"]
 # AAP 2.0 client for the uD3TN bundle agent (src/ud3tn), plus the
 # `ud3tn_node` example. See integrations/ud3tn/README.md.
 ud3tn = ["std"]
+# HTTP client for the dtn7-rs daemon (src/dtn7.rs), plus the `dtn7_node`
+# example. See integrations/dtn7/README.md.
+dtn7 = ["std"]
 # Insecure mock backends (MockSig, MockOts, MockKem) for tests and the
 # narrated examples. Off by default so a dependent cannot ship them by
 # accident; this crate's own tests and examples turn them on through the
@@ -83,6 +86,11 @@ required-features = ["mock"]
 name = "ud3tn_node"
 path = "examples/ud3tn_node.rs"
 required-features = ["ud3tn"]
+
+[[example]]
+name = "dtn7_node"
+path = "examples/dtn7_node.rs"
+required-features = ["dtn7"]
 
 [[example]]
 name = "refscenario"

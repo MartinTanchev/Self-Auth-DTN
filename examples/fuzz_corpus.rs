@@ -31,6 +31,23 @@ fn framed(frames: &[&Vec<u8>]) -> Vec<u8> {
     out
 }
 
+/// An RFC 9171 bundle from dtn://node1/ carrying `payload`, as dtnd's
+/// `/endpoint` returns it (for the `bp7_payload` target).
+fn bp7(payload: &[u8]) -> Vec<u8> {
+    let mut b = vec![0x9f, 0x88, 0x07, 0x00, 0x00];
+    for _ in 0..3 {
+        b.extend_from_slice(&[0x82, 0x01, 0x68]);
+        b.extend_from_slice(b"//node1/");
+    }
+    b.extend_from_slice(&[0x82, 0x00, 0x00, 0x1a, 0x00, 0x36, 0xee, 0x80]);
+    b.extend_from_slice(&[0x85, 0x0a, 0x02, 0x00, 0x00, 0x43, 0x82, 0x18, 0x1e]);
+    b.extend_from_slice(&[0x86, 0x01, 0x01, 0x00, 0x01, 0x5a]);
+    b.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    b.extend_from_slice(payload);
+    b.extend_from_slice(&[0x42, 0x00, 0x00, 0xff]);
+    b
+}
+
 fn main() {
     let root = PathBuf::from(
         std::env::args()
@@ -111,6 +128,11 @@ fn main() {
               a contact +60 +120 2 3 5000\na range +0 +86400 2 3 2\n"
                 .to_vec(),
         ],
+    );
+    write(
+        &root,
+        "bp7_payload",
+        &[bp7(b"x"), bp7(&bundles[0]), bp7(&bulletins[0])],
     );
     write(
         &root,

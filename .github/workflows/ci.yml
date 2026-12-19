@@ -16,7 +16,7 @@ jobs:
       - name: format
         run: cargo fmt --all -- --check
       - name: clippy (all targets, real backends, uD3TN client)
-        run: cargo clippy --all-targets --features "pq ud3tn" -- -D warnings
+        run: cargo clippy --all-targets --features "pq ud3tn dtn7" -- -D warnings
       - name: clippy (no_std library)
         run: cargo clippy --lib --no-default-features --features pq -- -D warnings
       - name: test
@@ -30,7 +30,7 @@ jobs:
       - name: bare-metal build (no_std, thumbv7em)
         run: cargo build --lib --release --no-default-features --features pq --target thumbv7em-none-eabihf
       - name: test (uD3TN AAP 2.0 client)
-        run: cargo test --all-targets --features ud3tn
+        run: cargo test --all-targets --features "ud3tn dtn7"
       - name: LM-OTS reference implementation agrees
         run: python3 integrations/lmots_ref.py
       - name: examples
@@ -48,7 +48,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.88
-      - run: cargo build --all-targets --features "pq ud3tn"
+      - run: cargo build --all-targets --features "pq ud3tn dtn7"
       - run: cargo test --features pq
 
   deny:

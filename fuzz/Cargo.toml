@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-self-auth-dtn = { path = "..", features = ["mock", "ud3tn"] }
+self-auth-dtn = { path = "..", features = ["mock", "ud3tn", "dtn7"] }
 
 # Not part of the parent workspace.
 [workspace]
@@ -74,6 +74,13 @@ bench = false
 [[bin]]
 name = "receiver_mutated"
 path = "fuzz_targets/receiver_mutated.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "bp7_payload"
+path = "fuzz_targets/bp7_payload.rs"
 test = false
 doc = false
 bench = false
