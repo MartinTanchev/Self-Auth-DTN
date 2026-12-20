@@ -20,7 +20,7 @@ and talks to dtnd as an ordinary application, here over dtnd's HTTP API
 | HTTP client (node id, register, send, receive) | `src/dtn7.rs` (feature `dtn7`, std only, no HTTP crate) | tested against in-process stand-ins (`src/dtn7.rs` unit tests, `tests/dtn7_loop.rs`) |
 | RFC 9171 reader for what `/endpoint` returns (source EID, payload block) | `src/dtn7.rs` (`bp7_payload`) | tested on hand-built bundles with CRCs, hop-count blocks, 32-bit lengths |
 | Endpoint program | `examples/dtn7_node.rs` | lab provisioning only; same commands as `ud3tn_node` |
-| Two-node harness | `run-local.sh` | passes against dtnd, mock and PQ; `BPSEC=1` fixed after its first run, rerun pending |
+| Two-node harness | `run-local.sh` | passes against dtnd: payload and `BPSEC=1`, mock and PQ |
 
 ## Status
 
@@ -31,8 +31,8 @@ documentation alone: the `lifetime=3600s` format on `/send`, `/endpoint`
 returning the whole bundle as RFC 9171 CBOR, the config keys, and that the
 harness's 1 s spacing keeps the order the summary expects.
 
-**Native BPSec mode (`BPSEC=1`): two bugs found on its first run, both
-fixed, rerun pending.** dtnd accepted every `POST /insert`, then abandoned
+**Native BPSec mode (`BPSEC=1`) passes against dtnd, mock and PQ, after
+two fixes found on its first run.** dtnd accepted every `POST /insert`, then abandoned
 the bundle at once (log: "Bundle's source is neither dtn:none nor an
 endpoint of this node"). RFC 9171, section 5.2, requires that: the source
 was the identity's self-certifying EID, `dtn://<id>/`, and dtnd's node ID
@@ -52,9 +52,17 @@ arrived; none of the five bundles did.
 Both are requirements on any agent that sends this form, not dtnd quirks,
 so a specification of the form has to state them.
 
-Still unconfirmed: that dtnd forwards a BIB or BCB with a security context
-it does not implement instead of discarding it (RFC 9172 leaves that to the
-node's policy).
+With both fixed, all five bundles arrive as RFC 9171 bundles, and their
+BIB and BCB verify and decrypt at the listener: dtnd, with its default
+configuration, forwards security blocks whose context it does not
+implement (RFC 9172 leaves that to the node's policy).
+
+The bundles go in through `/insert` and the bulletins through `/send`, and
+dtnd does not keep order between the two. In one mock run, bundle #2
+arrived after the membership bulletin sent after it, so it was authorized
+on arrival instead of held and promoted (`authorized=2 held=3`). With
+`BPSEC=1` the check accepts that summary, and only when `listen.log` shows
+exactly that order.
 
 ## Run it
 

@@ -225,8 +225,9 @@ waiting for a trusted hop costs against taking any hop now.
   bundles, promotion, decryption, an unvouched sender, revocation). See
   [`integrations/ud3tn`](integrations/ud3tn/README.md). The same exchange
   passes on two dtn7-rs nodes (dtnd), mock and post-quantum:
-  [`integrations/dtn7`](integrations/dtn7/README.md). Its native BPSec
-  variant was fixed after its first run (see there) and is being rerun.
+  [`integrations/dtn7`](integrations/dtn7/README.md), both as payloads
+  and in the native BPSec form, where dtnd forwards the self-auth security
+  blocks it does not implement.
 - **Formal models.** Tamarin theories for binding, rotation, first-seen
   logs, authorization, rollback, promotion and confidentiality, each with a
   negative control; all 37 lemmas give their expected result for 0.9.
@@ -551,8 +552,8 @@ The wire format is now version 4; earlier versions are refused.
 - On uD3TN the security blocks travel inside the payload. The native BPSec
   form (`bpsec`) puts them in RFC 9172 blocks, but no agent implements the
   self-auth context yet, so relays forward them unchecked (if their policy
-  keeps unknown contexts at all). On dtnd the payload path passes; the
-  native path's rerun after its fixes is pending.
+  keeps unknown contexts at all). dtnd does, with its default
+  configuration; other agents' policies are untested.
 - The CDDL is checked by this repository's own subset checker; a full CDDL
   tool has not been run on it. The committed test vectors regenerate byte
   for byte on Windows and Linux.
