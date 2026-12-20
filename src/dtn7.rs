@@ -10,14 +10,15 @@
 //! plain TCP socket, with std only:
 //!
 //! - `GET /status/nodeid`: the node's EID as text
-//! - `GET /register?<endpoint>`, `GET /unregister?<endpoint>`
+//! - `GET /register?<endpoint>`, `GET /unregister?<endpoint>`: a local name,
+//!   or a whole EID (a group, or a self-certifying source the node hosts)
 //! - `POST /send?dst=<EID>&lifetime=<LIFETIME>`: the payload is the body
 //! - `GET /endpoint?<endpoint>`: the next received *bundle*, as raw BP7
 //!   CBOR, or the text "Nothing to receive". [`bp7_payload`] extracts the
 //!   source EID and the payload block.
 //!
-//! Tested here against a fake HTTP server and hand-built BP7 bundles, not
-//! against a running dtnd; see `integrations/dtn7/README.md`.
+//! Tested here against a fake HTTP server and hand-built BP7 bundles, and
+//! against two running dtnd nodes by `integrations/dtn7/run-local.sh`.
 
 use crate::alloc_prelude::*;
 use std::io::{self, Read, Write};

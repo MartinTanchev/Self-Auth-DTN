@@ -7,9 +7,8 @@ no handshake, before any key bulletin has arrived.
 
 Research prototype, version 0.11.0. Post-quantum (ML-DSA-87 or ML-DSA-65,
 LM-OTS, ML-KEM-1024, feature `pq`; optionally FN-DSA-1024, feature
-`fndsa`), `no_std`, tested against a real bundle agent (uD3TN), with a
-client for a second (dtn7-rs), and Tamarin models of its security
-properties.
+`fndsa`), `no_std`, tested against two real bundle agents (uD3TN and
+dtn7-rs), and Tamarin models of its security properties.
 
 ## Quick start
 
@@ -29,7 +28,7 @@ cargo run --release --example flood                    # minted-identity flood v
 make cddl                                              # encoders against spec/self-auth-dtn.cddl
 make vectors                                           # regenerate and check spec/vectors (real crates)
 UD3TN_DIR=~/ud3tn ./integrations/ud3tn/run-local.sh   # two real uD3TN nodes
-./integrations/dtn7/run-local.sh                       # two dtn7-rs nodes (not yet run, see its README)
+./integrations/dtn7/run-local.sh                       # two dtn7-rs nodes (dtnd)
 make formal                                   # Tamarin proofs, one lemma at a time
 ./scripts/run-all.sh                          # everything above, logged
 ```
@@ -201,7 +200,7 @@ waiting for a trusted hop costs against taking any hop now.
 
 ## Verification
 
-- **Tests.** 195 tests (`--features "ud3tn dtn7"`), 190 with `"pq fndsa"`: one regression
+- **Tests.** 196 tests (`--features "ud3tn dtn7"`), 190 with `"pq fndsa"`: one regression
   test per fixed flaw, arrival-order tests for every trust rule, decoder
   mutation tests including "accepted frames re-encode exactly", resource
   bounds, and end-to-end scenarios (rotation, compromise, forks, federation,
@@ -221,12 +220,13 @@ waiting for a trusted hop costs against taking any hop now.
 - **Wire format.** [`spec/self-auth-dtn.cddl`](spec/self-auth-dtn.cddl)
   specifies every structure on the wire; CI checks every encoder's output
   against it (`scripts/cddl_check.py`) and regenerates the deterministic
-  test vectors (`spec/vectors/`, once committed) byte for byte.
+  test vectors (`spec/vectors/`) byte for byte.
 - **Interop.** Two uD3TN nodes over MTCP, one scripted exchange (held
   bundles, promotion, decryption, an unvouched sender, revocation). See
   [`integrations/ud3tn`](integrations/ud3tn/README.md). The same exchange
-  for dtn7-rs is written and passes against a stand-in, not yet against
-  dtnd: [`integrations/dtn7`](integrations/dtn7/README.md).
+  passes on two dtn7-rs nodes (dtnd), mock and post-quantum:
+  [`integrations/dtn7`](integrations/dtn7/README.md). Its native BPSec
+  variant was fixed after its first run (see there) and is being rerun.
 - **Formal models.** Tamarin theories for binding, rotation, first-seen
   logs, authorization, rollback, promotion and confidentiality, each with a
   negative control; all 37 lemmas give their expected result for 0.9.
@@ -468,8 +468,8 @@ contacts as ION contact plans (`ionrc` syntax), for ION or for other tools.
   stack and time per operation on the host, to size a board).
 - **Tamarin models** for the 0.10 fixes (not yet run), **four new fuzz
   targets** plus `bp7_payload`, a seed corpus and an overnight script.
-- **dtn7-rs client** (feature `dtn7`), endpoint program and harness, not yet
-  run against dtnd.
+- **dtn7-rs client** (feature `dtn7`), endpoint program and harness; the
+  scripted exchange passes against two dtnd nodes.
 - `fips204` 0.5.1 (RUSTSEC-2026-0682).
 - **FN-DSA-1024 suite** (feature `fndsa`, draft FIPS 206): compact bundles
   of 1,408 B instead of 4,755 B.
@@ -482,6 +482,9 @@ contacts as ION contact plans (`ionrc` syntax), for ION or for other tools.
 - **Stapled membership** (`Sender::set_staple`).
 - **Native BPSec form** (`bpsec`): RFC 9171 bundles with the self-auth
   security context; `dtn7_node --bpsec` sends them through `POST /insert`.
+  Its creation time is DTN time, and the sending agent must count the
+  self-certifying source EID among its endpoints (`bpsec::source_eid`,
+  `bpsec::DTN_EPOCH_UNIX`); dtnd showed both.
 - **CDDL** (`spec/`), checked against the encoders; **test vectors**
   (feature `test-vectors`, never for deployment).
 - **`flood`**: minted identities on one link against the holding budgets.
@@ -548,11 +551,11 @@ The wire format is now version 4; earlier versions are refused.
 - On uD3TN the security blocks travel inside the payload. The native BPSec
   form (`bpsec`) puts them in RFC 9172 blocks, but no agent implements the
   self-auth context yet, so relays forward them unchecked (if their policy
-  keeps unknown contexts at all). The dtn7-rs path, payload and native, has
-  not been run against dtnd.
+  keeps unknown contexts at all). On dtnd the payload path passes; the
+  native path's rerun after its fixes is pending.
 - The CDDL is checked by this repository's own subset checker; a full CDDL
-  tool has not been run on it. The test vectors are generated but not yet
-  committed (they need the real crypto crates).
+  tool has not been run on it. The committed test vectors regenerate byte
+  for byte on Windows and Linux.
 - Holding moves storage onto relays: on Mars, prefer agreed needs 88 GB at
   the busiest node against 17 GB for bulletin-only (end to end, in
   `refscenario`). Relays have to be provisioned for it.

@@ -29,6 +29,22 @@
 //! age), and returns a [`Bundle`] for [`crate::verify::Receiver`]. Nothing
 //! cryptographic is checked here.
 //!
+//! Two things a deployment of this form must get right, both found by
+//! running it through dtnd:
+//!
+//! - **Clock.** The primary block's creation time is DTN time (RFC 9171,
+//!   section 4.2.6: milliseconds since 2000-01-01 00:00:00 UTC), and
+//!   [`encode`] writes the bundle's own creation time there, times 1000. So
+//!   a node using this form runs the crate on DTN time, in seconds
+//!   ([`DTN_EPOCH_UNIX`] converts from Unix time). A Unix-time bundle claims
+//!   to be created 30 years from now.
+//! - **Source endpoint.** The source is the self-certifying EID
+//!   ([`source_eid`]). RFC 9171, section 5.2, has a bundle agent abandon a
+//!   bundle whose source is neither `dtn:none` nor an endpoint of the node,
+//!   so the agent hosting an identity must count its EID among its own
+//!   endpoints (with dtnd: register it, `GET /register?dtn://<id>/`).
+//!   Where the node ID itself is self-certifying this holds already.
+//!
 //! [`SECURITY_CONTEXT_ID`] is in the range RFC 9172 reserves for
 //! local/site-specific use, until IANA assigns one.
 
@@ -47,6 +63,10 @@ use crate::wire::{
 /// reserved for local/site-specific use (RFC 9172, section 11.3); this one
 /// stands until IANA assigns a value.
 pub const SECURITY_CONTEXT_ID: i64 = -1453;
+
+/// Unix time of the DTN epoch, 2000-01-01 00:00:00 UTC (RFC 9171, section
+/// 4.2.6): DTN seconds = Unix seconds - `DTN_EPOCH_UNIX`.
+pub const DTN_EPOCH_UNIX: u64 = 946_684_800;
 
 /// Security context parameter identifiers.
 pub mod param {
@@ -394,7 +414,10 @@ pub fn encode(bundle: &Bundle, suite: u64, destination: &Eid) -> Result<Vec<u8>,
     Ok(buf)
 }
 
-fn source_eid(bundle: &Bundle) -> Eid {
+/// The source EID [`encode`] puts in the primary block: the
+/// self-certifying EID, or `ipn:N.0`. The bundle agent that sends the
+/// bundle must count it among its endpoints (see the module docs).
+pub fn source_eid(bundle: &Bundle) -> Eid {
     match bundle.name {
         SourceName::SelfCertifying => Eid::self_certifying(&bundle.source_id),
         SourceName::Ipn(n) => Eid::Ipn {

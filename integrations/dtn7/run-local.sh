@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Two real dtn7-rs nodes on localhost, self-auth-dtn endpoints on each, one
-# scripted exchange, checked. NOT YET RUN against a real dtnd: written from
-# dtn7-rs's documented config file and HTTP API; expect to adjust it once.
+# scripted exchange, checked. Passes against dtnd as payloads (mock and PQ);
+# for BPSEC=1 see the README's status section.
 #
 #   ./integrations/dtn7/run-local.sh          # mock crypto
 #   PQ=1 ./integrations/dtn7/run-local.sh     # ML-DSA / ML-KEM

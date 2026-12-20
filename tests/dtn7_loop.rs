@@ -74,6 +74,8 @@ fn wrap(dst: &str, payload: &[u8]) -> Vec<u8> {
 struct Dtnd {
     queues: Vec<(String, VecDeque<Vec<u8>>)>,
     sends: Vec<String>,
+    /// Inserted bundles dropped because their source is not ours.
+    abandoned: u64,
 }
 
 fn read_request(s: &mut TcpStream) -> (String, Vec<u8>) {
@@ -159,6 +161,23 @@ fn fake_dtnd(node: &'static str) -> (u16, Arc<Mutex<Dtnd>>) {
                     // A whole bundle from the application: route it to the
                     // local endpoint its destination EID names.
                     let dec = self_auth_dtn::bpsec::decode(&body).expect("a self-auth BPv7 bundle");
+                    // As dtnd does (RFC 9171, section 5.2): a bundle whose
+                    // source is neither dtn:none nor an endpoint of this node
+                    // is abandoned, and the request still succeeds.
+                    let source = self_auth_dtn::bpsec::source_eid(&dec.bundle).to_string();
+                    let ours = source == node
+                        || d.queues
+                            .iter()
+                            .any(|(n, _)| *n == source || format!("{node}{n}") == source);
+                    if !ours {
+                        d.abandoned += 1;
+                        reply(
+                            &mut s,
+                            "200 OK",
+                            format!("Sent {} bytes", body.len()).as_bytes(),
+                        );
+                        continue;
+                    }
                     let local = dec
                         .destination
                         .to_string()
@@ -310,6 +329,8 @@ fn bpsec_bundles_go_in_whole_and_come_out_verifiable() {
     let a = Identity::<MockSig>::incept(&[2u8; 32], &[3u8; 32], b"a");
     let b = Sender::new(&a, SourceName::SelfCertifying).send_plain(b"secured by BPSec");
     let dst = Eid::parse("dtn://node1/sad").unwrap();
+    // The node hosts a's identity, so a's EID is one of its endpoints.
+    api.register(&bpsec::source_eid(&b).to_string()).unwrap();
     api.insert(&bpsec::encode(&b, SUITE_MOCK, &dst).unwrap())
         .unwrap();
     let raw = api.receive_raw("sad").unwrap().unwrap();
@@ -322,4 +343,22 @@ fn bpsec_bundles_go_in_whole_and_come_out_verifiable() {
         ReceivedPayload::Plain(b"secured by BPSec".to_vec())
     );
     assert_eq!(api.receive_raw("sad").unwrap(), None);
+}
+
+#[test]
+fn bpsec_bundle_from_an_unregistered_source_is_abandoned() {
+    // What dtnd did on the first real run: the source, a self-certifying
+    // EID, was not an endpoint of the node, so the bundle was dropped on
+    // insert (RFC 9171, section 5.2) while the HTTP call succeeded.
+    use self_auth_dtn::bpsec::{self, Eid};
+    let (port, state) = fake_dtnd("dtn://node1/");
+    let api = Dtn7Client::new("127.0.0.1", port);
+    api.register("sad").unwrap();
+    let a = Identity::<MockSig>::incept(&[2u8; 32], &[3u8; 32], b"a");
+    let b = Sender::new(&a, SourceName::SelfCertifying).send_plain(b"dropped");
+    let dst = Eid::parse("dtn://node1/sad").unwrap();
+    api.insert(&bpsec::encode(&b, SUITE_MOCK, &dst).unwrap())
+        .unwrap();
+    assert_eq!(api.receive_raw("sad").unwrap(), None);
+    assert_eq!(state.lock().unwrap().abandoned, 1);
 }

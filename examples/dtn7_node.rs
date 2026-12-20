@@ -11,11 +11,17 @@
 //!                    [--msg TEXT] [--count N] [--confidential] [--bpsec] \
 //!                    [--bulletins first|last|none] [--material always|first]
 //!   dtn7_node revoke --api 127.0.0.1:3000 --name a --to dtn://node2/sad \
-//!                    [--effective-at UNIX_SECONDS]
+//!                    [--effective-at DTN_SECONDS]
 //!
 //! --bpsec sends each bundle as a whole RFC 9171 bundle (POST /insert) with
 //! its security in a BPSec block (self_auth_dtn::bpsec) instead of as a
 //! payload; bulletins still travel as payloads. The listener reads both.
+//! The sender registers its self-certifying EID with dtnd first: a bundle
+//! agent abandons a bundle whose source is not one of its endpoints
+//! (RFC 9171, section 5.2).
+//!
+//! All times are DTN time (seconds since 2000-01-01 UTC), the clock the
+//! BPv7 creation timestamp uses.
 //!
 //! Common: --agent ENDPOINT (default "sad"), --lifetime SECONDS (default 3600),
 //! --poll-ms MS (default 200).
@@ -28,7 +34,7 @@
 //! Built with `--features "dtn7 mock"` (mock crypto) or `--features "dtn7 pq"`
 //! (ML-DSA-87, LM-OTS, ML-KEM-1024). Both ends must use the same build.
 //!
-//! Not yet run against a real dtnd; see integrations/dtn7/README.md.
+//! Run against two real dtnd nodes by integrations/dtn7/run-local.sh.
 
 use self_auth_dtn::bpsec::{self, Eid};
 use self_auth_dtn::dtn7::{bp7_payload, Dtn7Client};
@@ -178,10 +184,12 @@ fn parse() -> Args {
     a
 }
 
+/// DTN time in seconds (RFC 9171, section 4.2.6), the clock bpsec::encode
+/// writes into the primary block.
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_secs().saturating_sub(bpsec::DTN_EPOCH_UNIX))
         .unwrap_or(0)
 }
 
@@ -202,6 +210,8 @@ struct Endpoint {
     agent: String,
     lifetime: u64,
     poll: Duration,
+    /// Source EIDs already registered for `--bpsec` inserts.
+    hosted: Vec<String>,
 }
 
 /// Connect and register. dtnd queues bundles for a registered endpoint, so
@@ -226,6 +236,7 @@ fn open(a: &Args, _subscriber: bool) -> Endpoint {
         agent: a.agent.clone(),
         lifetime: a.lifetime,
         poll: Duration::from_millis(a.poll_ms),
+        hosted: Vec::new(),
     }
 }
 
@@ -251,6 +262,18 @@ impl Endpoint {
             eprintln!("encode: {e:?}");
             exit(1)
         });
+        // dtnd abandons a bundle whose source is not one of its endpoints
+        // (RFC 9171, section 5.2), and the source here is the identity's
+        // self-certifying EID, not the node's. This node hosts that
+        // identity, so it registers the EID as its own.
+        let source = bpsec::source_eid(bundle).to_string();
+        if !self.hosted.contains(&source) {
+            self.c.register(&source).unwrap_or_else(|e| {
+                eprintln!("register {source}: {e}");
+                exit(1)
+            });
+            self.hosted.push(source);
+        }
         self.c.insert(&bytes).unwrap_or_else(|e| {
             eprintln!("insert: {e}");
             exit(1)

@@ -20,24 +20,41 @@ and talks to dtnd as an ordinary application, here over dtnd's HTTP API
 | HTTP client (node id, register, send, receive) | `src/dtn7.rs` (feature `dtn7`, std only, no HTTP crate) | tested against in-process stand-ins (`src/dtn7.rs` unit tests, `tests/dtn7_loop.rs`) |
 | RFC 9171 reader for what `/endpoint` returns (source EID, payload block) | `src/dtn7.rs` (`bp7_payload`) | tested on hand-built bundles with CRCs, hop-count blocks, 32-bit lengths |
 | Endpoint program | `examples/dtn7_node.rs` | lab provisioning only; same commands as `ud3tn_node` |
-| Two-node harness | `run-local.sh` | **not yet run against dtnd** |
+| Two-node harness | `run-local.sh` | passes against dtnd, mock and PQ; `BPSEC=1` fixed after its first run, rerun pending |
 
-## Status: not verified against dtnd
+## Status
 
-Everything above was written from dtn7-rs's documentation (`doc/http-client-api.md`,
-`examples/dtn7.toml.example`) and tested against stand-ins, not against a
-running dtnd. In particular, unconfirmed:
+**Payload mode passes against dtnd.** Two dtnd nodes on a Linux VM, mock
+crypto and ML-DSA-87 / LM-OTS / ML-KEM-1024, give the expected summary line
+(`run-all.sh` steps 42 and 43). That settles what was written from the
+documentation alone: the `lifetime=3600s` format on `/send`, `/endpoint`
+returning the whole bundle as RFC 9171 CBOR, the config keys, and that the
+harness's 1 s spacing keeps the order the summary expects.
 
-- the lifetime format `lifetime=3600s` on `/send` (the docs show only `<LIFETIME>`)
-- that `/endpoint?sad` returns the whole bundle as RFC 9171 CBOR, indefinite
-  outer array, as `bp7_payload` expects
-- the config keys in `run-local.sh` and `dtnd -c FILE`
-- that two runs of `send` in one second, and epidemic routing, keep the order
-  the expected summary assumes (the harness sleeps 1 s between runs)
+**Native BPSec mode (`BPSEC=1`): two bugs found on its first run, both
+fixed, rerun pending.** dtnd accepted every `POST /insert`, then abandoned
+the bundle at once (log: "Bundle's source is neither dtn:none nor an
+endpoint of this node"). RFC 9171, section 5.2, requires that: the source
+was the identity's self-certifying EID, `dtn://<id>/`, and dtnd's node ID
+is `dtn://node1/`. The bulletins, sent as payloads from `dtn://node1/sad`,
+arrived; none of the five bundles did.
 
-The scripted exchange does pass through the real `dtn7_node` binaries against
-a loopback stand-in for two dtnd APIs, mock crypto, with the expected summary
-line.
+- The sender now registers its self-certifying EID with its dtnd before
+  inserting (`GET /register?dtn://<id>/`): the node hosts that identity,
+  so the EID is one of its endpoints. A node whose own node ID is
+  self-certifying needs no registration. The stand-in in
+  `tests/dtn7_loop.rs` now abandons such bundles too, so this is tested.
+- The log also showed the creation time: the example stamped Unix
+  seconds, which `bpsec::encode` writes as DTN time, so the bundles claimed
+  to be created in 2056. The endpoint program now runs on DTN time
+  (`bpsec::DTN_EPOCH_UNIX`).
+
+Both are requirements on any agent that sends this form, not dtnd quirks,
+so a specification of the form has to state them.
+
+Still unconfirmed: that dtnd forwards a BIB or BCB with a security context
+it does not implement instead of discarding it (RFC 9172 leaves that to the
+node's policy).
 
 ## Run it
 
@@ -79,10 +96,9 @@ $N send --api 127.0.0.1:3000 --name a --to dtn://node2/sad --to-name b --confide
 sends each self-auth bundle as a whole RFC 9171 bundle through
 `POST /insert`, its security in a BIB or BCB with the self-auth context
 (`src/bpsec.rs`), instead of as a payload. Bulletins still travel as
-payloads. The listener decodes both. Unconfirmed against dtnd: that
-`/insert` accepts the bundle, and that dtnd forwards a BIB whose security
-context it does not implement instead of discarding it (RFC 9172 leaves
-that to the node's policy).
+payloads. The listener decodes both. The sender registers its
+self-certifying EID with dtnd first, and all times are DTN time; see the
+status section for why.
 
 ## Interop, not just carriage
 
